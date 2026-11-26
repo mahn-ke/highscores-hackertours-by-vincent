@@ -137,3 +137,64 @@ test('without a GBA client id a GBA token is refused', async t => {
     const { post } = await fixture(t, { consoleGba: '' });
     assert.equal((await post(valid, await token('console-gba'))).status, 403);
 });
+
+test('tracks: simultaneous departures split, Gleise alternate and never change', async t => {
+    const { base } = await fixture(t);
+    const put = async (tours, azp = 'console-3ds', event = '40c3ht') => fetch(`${base}/api/tracks/${event}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await token(azp)}` }, body: JSON.stringify({ tours }),
+    });
+    const at = (hour, minute = 0) => nowSeconds + hour * 3600 + minute * 60;
+    assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht`)).json(), { event: '40c3ht', tracks: [] });
+    // 14:15 DESY, 14:30 Senderkombinat + Wunderland, 14:45 DESY EN + XFEL EN, 15:00 Flora.
+    const day = [{ id: 10, startsAt: at(14, 15) }, { id: 21, startsAt: at(14, 30) }, { id: 20, startsAt: at(14, 30) },
+        { id: 31, startsAt: at(14, 45) }, { id: 30, startsAt: at(14, 45) }, { id: 40, startsAt: at(15) }];
+    const first = await put(day);
+    assert.equal(first.status, 200);
+    const gleisOf = map => Object.fromEntries(map.tracks.map(row => [row.id, row.gleis]));
+    const map = await first.json();
+    assert.deepEqual(map.tracks.map(row => row.id), [10, 20, 21, 30, 31, 40]);
+    assert.deepEqual(gleisOf(map), { 10: 1, 20: 2, 21: 1, 30: 1, 31: 2, 40: 1 });
+    // The Switch reports the same list plus a new evening slot and a moved Flora: nothing announced changes.
+    const second = await (await put([...day.slice(0, 5), { id: 40, startsAt: at(15, 30) }, { id: 50, startsAt: at(17) }], 'console-switch')).json();
+    assert.deepEqual(gleisOf(second), { ...gleisOf(map), 50: 2 });
+    assert.equal(second.tracks.find(row => row.id === 40).startsAt, at(15, 30));
+    // A slot inserted before announced ones goes to the Gleis idle longest at its own start time.
+    assert.equal(gleisOf(await (await put([{ id: 60, startsAt: at(14, 20) }])).json())[60], 2);
+    assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht`)).json(), await (await put([])).json());
+    assert.deepEqual((await (await fetch(`${base}/api/tracks/other`)).json()).tracks, []);
+});
+
+test('tracks: reject malformed reports and unauthenticated writes', async t => {
+    const { base } = await fixture(t);
+    const auth = await token();
+    const put = (body, event = '40c3ht', headers = {}) => fetch(`${base}/api/tracks/${event}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth}`, ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+    const tour = { id: 1, startsAt: nowSeconds };
+    const cases = [null, [], {}, { tours: {} }, { tours: [tour], extra: 1 }, { tours: [tour, tour] }, { tours: Array.from({ length: 301 }, (_, id) => ({ id, startsAt: nowSeconds })) },
+        ...[{ ...tour, gleis: 1 }, { id: -1, startsAt: nowSeconds }, { id: 1.5, startsAt: nowSeconds }, { id: '1', startsAt: nowSeconds },
+            { id: 1, startsAt: 1577836799 }, { id: 1, startsAt: 4102444801 }, { id: 1 }, null].map(row => ({ tours: [row] }))];
+    for (const body of cases) assert.equal((await put(body)).status, 400, JSON.stringify(body));
+    assert.equal((await put('{')).status, 400);
+    assert.equal((await put({ tours: [tour] }, '40C3')).status, 400);
+    assert.equal((await fetch(`${base}/api/tracks/%ZZ`)).status, 400);
+    assert.equal((await put({ tours: [tour] }, '40c3ht', { 'Content-Type': 'text/plain' })).status, 400);
+    assert.equal((await put({ tours: [tour] }, '40c3ht', { Authorization: '' })).status, 401);
+    assert.equal((await put({ tours: [tour] }, '40c3ht', { Authorization: `Bearer ${await token('unknown')}` })).status, 403);
+    assert.equal((await fetch(`${base}/api/tracks/40c3ht`, { method: 'POST' })).status, 404);
+    assert.deepEqual((await (await fetch(`${base}/api/tracks/40c3ht`)).json()).tracks, []);
+});
+
+test('tracks survive closing and reopening the service', async t => {
+    const directory = `.test-data-tracks-${process.pid}`;
+    mkdirSync(directory);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/scores.sqlite`;
+    const first = await fixture(t, { databasePath });
+    const body = JSON.stringify({ tours: [{ id: 7, startsAt: nowSeconds }, { id: 8, startsAt: nowSeconds }] });
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${await token()}` };
+    const before = await (await fetch(`${first.base}/api/tracks/40c3ht`, { method: 'PUT', headers, body })).json();
+    await new Promise(resolve => { first.server.closeAllConnections(); first.server.close(resolve); });
+    const second = await fixture(t, { databasePath });
+    assert.deepEqual(await (await fetch(`${second.base}/api/tracks/40c3ht`)).json(), before);
+});

@@ -15,6 +15,24 @@ const submission = {
         name: score.properties.name, ms: score.properties.ms, achievedAt: score.properties.achievedAt,
     },
 };
+const track = {
+    type: 'object', additionalProperties: false, required: ['id', 'startsAt'],
+    properties: {
+        id: { type: 'integer', minimum: 0, maximum: 9007199254740991, description: 'Pretix item id of the tour slot.' },
+        startsAt: { type: 'integer', minimum: 1577836800, maximum: 4102444800, description: 'Departure as the consoles\' local wall-clock seconds since 1970 (no time zone).' },
+    },
+};
+const tourList = {
+    type: 'object', additionalProperties: false, required: ['tours'],
+    properties: { tours: { type: 'array', maxItems: 300, items: track, description: 'Ids must be unique.' } },
+};
+const trackMap = {
+    type: 'object', additionalProperties: false, required: ['event', 'tracks'],
+    properties: {
+        event: submission.properties.course,
+        tracks: { type: 'array', description: 'Sorted by startsAt, then id.', items: { ...track, required: ['id', 'startsAt', 'gleis'], properties: { ...track.properties, gleis: { type: 'integer', enum: [1, 2] } } } },
+    },
+};
 const json = schema => ({ 'application/json': { schema } });
 const response = (description, schema) => ({ description, content: json(schema) });
 const error = { type: 'object', required: ['error'], properties: { error: { type: 'string' } } };
@@ -26,9 +44,9 @@ const storedScore = {
 
 export const openapi = {
     openapi: '3.0.3',
-    info: { title: 'Hackertours Racing Highscores API', version: '1.0.0', description: 'Shared public leaderboard for Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server). Authenticated console submissions are client-reported, not cheat-proof.' },
+    info: { title: 'Hackertours Racing Highscores API', version: '1.1.0', description: 'Shared public leaderboard for Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server), and the Gleis assignment of tour departures shown on the consoles\' departure boards. Authenticated console submissions are client-reported, not cheat-proof.' },
     servers: [{ url: '/' }],
-    components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } }, schemas: { Score: score, Submission: submission, StoredScore: storedScore } },
+    components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } }, schemas: { Score: score, Submission: submission, StoredScore: storedScore, TourList: tourList, TrackMap: trackMap } },
     paths: {
         '/healthz': { get: { operationId: 'getHealth', summary: 'Check the service and database', responses: { 200: response('Healthy', { type: 'object', properties: { status: { type: 'string', enum: ['ok'] } } }) } } },
         '/api/courses': { get: { operationId: 'getCourses', summary: 'List courses with scores', responses: { 200: response('Course summaries sorted by course', { type: 'array', items: { type: 'object', required: ['course', 'count', 'bestMs'], properties: { course: submission.properties.course, count: { type: 'integer', minimum: 1 }, bestMs: score.properties.ms } } }) } } },
@@ -40,6 +58,24 @@ export const openapi = {
             ],
             responses: { 200: response('Ranked scores', { type: 'array', items: score }), 400: response('Invalid course or limit', error) },
         } },
+        '/api/tracks/{event}': {
+            parameters: [{ name: 'event', in: 'path', required: true, schema: { ...submission.properties.course, description: 'Pretix event slug, e.g. 40c3ht.' } }],
+            get: {
+                operationId: 'getTracks', summary: 'Get the Gleis (platform track) of every known tour slot of an event',
+                responses: { 200: response('Gleis assignments; unknown events have none', trackMap), 400: response('Invalid event', error) },
+            },
+            put: {
+                operationId: 'claimTracks', summary: 'Report an event\'s tour slots and get their Gleise (shares the per-client quota)', security: [{ bearer: [] }],
+                description: 'Same token rules as score submission. Send application/json, at most 16384 bytes. Unseen ids get a Gleis that never changes afterwards: the one without a departure at that time that has been idle longest, ties to Gleis 1. Known ids keep their Gleis; a changed startsAt is stored. Ids not listed are kept.',
+                requestBody: { required: true, content: json(tourList) },
+                responses: {
+                    200: response('All Gleis assignments of the event', trackMap),
+                    400: response('Invalid event, malformed JSON, invalid tours, wrong content type, or oversized body', error),
+                    401: response('Missing, invalid or expired access token', error), 403: response('Token client is not allowed', error),
+                    429: { ...response('Client quota exhausted', error), headers: { 'Retry-After': { schema: { type: 'integer' }, description: 'Seconds until next minute.' } } },
+                },
+            },
+        },
         '/api/scores': { post: {
             operationId: 'submitScore', summary: 'Submit a score (60 requests per client per minute)', security: [{ bearer: [] }],
             description: 'Keycloak RS256 access token with issuer, exp, iat, sub and allowed azp required. Platform comes from azp, never the body. Send application/json, at most 4096 bytes. Only the five documented fields are accepted. Duplicate id returns the existing row unchanged, even if valid submitted fields differ.',

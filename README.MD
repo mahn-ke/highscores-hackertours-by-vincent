@@ -15,6 +15,8 @@ The complete machine-readable API is available at `/openapi.json`.
 | GET | `/api/scores/:course[?limit=N]` | None | All scores, or the first N |
 | GET | `/api/courses` | None | `[{"course":"ccchh","count":1,"bestMs":12345}]`, sorted by course |
 | POST | `/api/scores` | Bearer access token | 201 for a new score, 200 for an existing id |
+| GET | `/api/tracks/:event` | None | Gleis of every known tour slot of a pretix event |
+| PUT | `/api/tracks/:event` | Bearer access token | Report tour slots; returns the event's Gleis map |
 
 Scores are ordered by `ms ASC`, then `achievedAt ASC`, then canonical id for
 otherwise exact ties. Unknown courses return `[]`. `limit` must occur at most once
@@ -53,6 +55,25 @@ client, 404 for unknown routes, and 429 for the per-client quota (60 POST attemp
 per fixed server minute, including invalid bodies and retries). Respect the
 `Retry-After` seconds on 429. A network failure or 5xx can be retried using the
 same id. Refresh the access token on expiration/401, not on every score.
+
+### Departure board Gleise
+
+The 3DS and Switch departure boards stand at Gleis 1 or 2 and show only the tours on their own Gleis.
+Consoles PUT the tour slots they read from pretix (`event` is the pretix event slug, same pattern as `course`):
+
+```json
+{"tours":[{"id":123,"startsAt":1798462200}]}
+```
+
+`id` is the pretix item id (unique, non-negative integer); `startsAt` is the departure as the consoles' local
+wall-clock seconds (no time zone), 1577836800–4102444800. At most 300 tours and 16384 bytes. GET and PUT both
+return `{"event":"40c3ht","tracks":[{"id":123,"startsAt":1798462200,"gleis":1}]}` sorted by `startsAt`, then id.
+
+An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there.
+Unseen ids are placed in start order. Each goes to the Gleis that has no departure at that time and has been
+idle longest before it, ties going to Gleis 1, so tours that start together always split. A known id with a
+changed `startsAt` keeps its Gleis. Ids missing from a report are kept. PUT shares the per-client quota with
+score submissions.
 
 ## Console authentication
 

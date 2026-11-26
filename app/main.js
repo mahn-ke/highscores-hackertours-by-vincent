@@ -8,6 +8,9 @@ import { openapi } from './openapi.js';
 const coursePattern = /^[a-z0-9_-]{1,31}$/;
 const idPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i;
 const earliestAchievement = 1577836800; // 2020-01-01, well before either console port.
+const latestDeparture = 4102444800; // 2100-01-01; tour start times are the consoles' local wall-clock seconds.
+const maxTours = 300;
+const gleise = [1, 2];
 
 export function createApp({
     databasePath = process.env.DATABASE_PATH || '/data/scores.sqlite',
@@ -41,7 +44,11 @@ export function createApp({
             id TEXT PRIMARY KEY, course TEXT NOT NULL, name TEXT NOT NULL,
             ms INTEGER NOT NULL, platform TEXT NOT NULL, achievedAt INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS scores_ranking ON scores(course, ms, achievedAt, id);`);
+        CREATE INDEX IF NOT EXISTS scores_ranking ON scores(course, ms, achievedAt, id);
+        CREATE TABLE IF NOT EXISTS tracks (
+            event TEXT NOT NULL, itemId INTEGER NOT NULL, startsAt INTEGER NOT NULL, gleis INTEGER NOT NULL,
+            platform TEXT NOT NULL, assignedAt INTEGER NOT NULL, PRIMARY KEY (event, itemId)
+        );`);
     const insert = db.prepare('INSERT INTO scores (id, course, name, ms, platform, achievedAt) VALUES (?, ?, ?, ?, ?, ?)');
     const byId = db.prepare('SELECT * FROM scores WHERE id = ?');
     const ranking = db.prepare('SELECT name, ms, platform, achievedAt FROM scores WHERE course = ? ORDER BY ms, achievedAt, id LIMIT ?');
@@ -49,6 +56,96 @@ export function createApp({
     const send = (res, status, value, headers = {}) => {
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
         res.end(JSON.stringify(value));
+    };
+    const decodePath = value => { try { return decodeURIComponent(value); } catch { return ''; } };
+    // Verifies the console's bearer token and rate limit; answers the request itself and returns undefined on failure.
+    const authorize = async (req, res) => {
+        const bearer = /^Bearer (\S+)$/i.exec(req.headers.authorization || '');
+        if (!bearer) return void send(res, 401, { error: 'Bearer token required' }, { 'WWW-Authenticate': 'Bearer' });
+        let payload;
+        try {
+            ({ payload } = await jwtVerify(bearer[1], keys, {
+                issuer, algorithms: ['RS256'], requiredClaims: ['exp', 'iat', 'sub', 'azp'], currentDate: new Date(now()),
+            }));
+        } catch {
+            return void send(res, 401, { error: 'Invalid or expired token' }, { 'WWW-Authenticate': 'Bearer' });
+        }
+        const platform = clients.get(payload.azp);
+        if (!platform) return void send(res, 403, { error: 'Client is not allowed' });
+        const minute = Math.floor(now() / 60000);
+        const bucket = buckets.get(payload.azp);
+        const count = bucket?.minute === minute ? bucket.count + 1 : 1;
+        buckets.set(payload.azp, { minute, count });
+        if (count > rateLimit) return void send(res, 429, { error: 'Rate limit exceeded' }, { 'Retry-After': String(60 - Math.floor(now() / 1000) % 60) });
+        return platform;
+    };
+    // Reads a JSON body of at most `limit` bytes; answers the request itself and returns undefined on failure.
+    const readJson = async (req, res, limit) => {
+        if (!/^application\/json(?:\s*;.*)?$/i.test(req.headers['content-type'] || '')) return void send(res, 400, { error: 'Content-Type must be application/json' });
+        try {
+            const chunks = [];
+            let size = 0;
+            for await (const chunk of req) {
+                size += chunk.length;
+                if (size > limit) return void send(res, 400, { error: `Body exceeds ${limit} bytes` });
+                chunks.push(chunk);
+            }
+            return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch { return void send(res, 400, { error: 'Invalid JSON' }); }
+    };
+    const validTours = body => {
+        if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).length !== 1 ||
+            !Array.isArray(body.tours) || body.tours.length > maxTours) return undefined;
+        const seen = new Set();
+        for (const tour of body.tours) {
+            if (!tour || Array.isArray(tour) || typeof tour !== 'object' || Object.keys(tour).length !== 2 ||
+                !Number.isSafeInteger(tour.id) || tour.id < 0 || seen.has(tour.id) ||
+                !Number.isSafeInteger(tour.startsAt) || tour.startsAt < earliestAchievement || tour.startsAt > latestDeparture) return undefined;
+            seen.add(tour.id);
+        }
+        return body.tours;
+    };
+    const trackRows = db.prepare('SELECT itemId AS id, startsAt, gleis FROM tracks WHERE event = ? ORDER BY startsAt, itemId');
+    const trackMap = event => ({ event, tracks: trackRows.all(event) });
+    const moveTrack = db.prepare('UPDATE tracks SET startsAt = ? WHERE event = ? AND itemId = ?');
+    const insertTrack = db.prepare('INSERT INTO tracks (event, itemId, startsAt, gleis, platform, assignedAt) VALUES (?, ?, ?, ?, ?, ?)');
+    // Assigned Gleise never change. Each unseen tour goes to the Gleis that has no departure at its start time and
+    // has been idle the longest before it, so tours starting together always split and the load alternates.
+    const assignTracks = (event, tours, platform) => {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            const known = new Map(trackRows.all(event).map(row => [row.id, row]));
+            const fresh = [];
+            for (const tour of tours) {
+                const row = known.get(tour.id);
+                if (!row) fresh.push(tour);
+                else if (row.startsAt !== tour.startsAt) {
+                    moveTrack.run(tour.startsAt, event, tour.id);
+                    row.startsAt = tour.startsAt;
+                }
+            }
+            fresh.sort((a, b) => a.startsAt - b.startsAt || a.id - b.id);
+            const placed = [...known.values()];
+            for (const tour of fresh) {
+                const candidates = gleise.map(gleis => {
+                    const before = placed.filter(row => row.gleis === gleis && row.startsAt <= tour.startsAt);
+                    return {
+                        gleis,
+                        busy: before.some(row => row.startsAt === tour.startsAt),
+                        last: before.reduce((latest, row) => Math.max(latest, row.startsAt), -Infinity),
+                    };
+                });
+                const open = candidates.filter(candidate => !candidate.busy);
+                if (!open.length) console.warn(`More than ${gleise.length} tours of ${event} start at ${tour.startsAt}`);
+                const choice = (open.length ? open : candidates).reduce((best, candidate) => candidate.last < best.last ? candidate : best);
+                insertTrack.run(event, tour.id, tour.startsAt, choice.gleis, platform, Math.floor(now() / 1000));
+                placed.push({ id: tour.id, startsAt: tour.startsAt, gleis: choice.gleis });
+            }
+            db.exec('COMMIT');
+        } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+        }
     };
     const server = createServer(async (req, res) => {
         try {
@@ -72,39 +169,24 @@ export function createApp({
                 }
                 return send(res, 200, ranking.all(course, limits.length ? Number(limits[0]) : -1));
             }
-            if (req.method !== 'POST' || url.pathname !== '/api/scores') return send(res, 404, { error: 'Not found' });
-            const bearer = /^Bearer (\S+)$/i.exec(req.headers.authorization || '');
-            if (!bearer) return send(res, 401, { error: 'Bearer token required' }, { 'WWW-Authenticate': 'Bearer' });
-            let payload;
-            try {
-                ({ payload } = await jwtVerify(bearer[1], keys, {
-                    issuer, algorithms: ['RS256'], requiredClaims: ['exp', 'iat', 'sub', 'azp'], currentDate: new Date(now()),
-                }));
-            } catch {
-                return send(res, 401, { error: 'Invalid or expired token' }, { 'WWW-Authenticate': 'Bearer' });
+            const tracksEvent = url.pathname.startsWith('/api/tracks/') ? decodePath(url.pathname.slice('/api/tracks/'.length)) : undefined;
+            if (tracksEvent !== undefined && req.method === 'GET') {
+                if (!coursePattern.test(tracksEvent)) return send(res, 400, { error: 'Invalid event' });
+                return send(res, 200, trackMap(tracksEvent));
             }
-            const platform = clients.get(payload.azp);
-            if (!platform) return send(res, 403, { error: 'Client is not allowed' });
-            const minute = Math.floor(now() / 60000);
-            const bucket = buckets.get(payload.azp);
-            const count = bucket?.minute === minute ? bucket.count + 1 : 1;
-            buckets.set(payload.azp, { minute, count });
-            if (count > rateLimit) return send(res, 429, { error: 'Rate limit exceeded' }, { 'Retry-After': String(60 - Math.floor(now() / 1000) % 60) });
-            if (!/^application\/json(?:\s*;.*)?$/i.test(req.headers['content-type'] || '')) return send(res, 400, { error: 'Content-Type must be application/json' });
-            let body;
-            try {
-                const chunks = [];
-                let size = 0;
-                for await (const chunk of req) {
-                    size += chunk.length;
-                    if (size > 4096) {
-                        send(res, 400, { error: 'Body exceeds 4096 bytes' });
-                        return;
-                    }
-                    chunks.push(chunk);
-                }
-                body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            } catch { return send(res, 400, { error: 'Invalid JSON' }); }
+            const isTracks = tracksEvent !== undefined && req.method === 'PUT';
+            if (!isTracks && (req.method !== 'POST' || url.pathname !== '/api/scores')) return send(res, 404, { error: 'Not found' });
+            if (isTracks && !coursePattern.test(tracksEvent)) return send(res, 400, { error: 'Invalid event' });
+            const platform = await authorize(req, res);
+            if (!platform) return;
+            const body = await readJson(req, res, isTracks ? 16384 : 4096);
+            if (body === undefined) return;
+            if (isTracks) {
+                const tours = validTours(body);
+                if (!tours) return send(res, 400, { error: 'Invalid tours' });
+                assignTracks(tracksEvent, tours, platform);
+                return send(res, 200, trackMap(tracksEvent));
+            }
             const fields = ['id', 'course', 'name', 'ms', 'achievedAt'];
             if (!body || Array.isArray(body) || typeof body !== 'object' ||
                 Object.keys(body).length !== fields.length || !fields.every(field => Object.hasOwn(body, field)) ||
