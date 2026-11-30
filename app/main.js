@@ -32,6 +32,10 @@ export function createApp({
     appBaseUrl = process.env.APP_BASE_URL,
     adminRoleClient = process.env.ADMIN_ROLE_CLIENT || 'realm-management',
     adminRole = process.env.ADMIN_ROLE || 'manage-users',
+    // The admin page's tour title lookup: the DNS resolver (dns.promises.lookup signature), and for tests only, plain-http
+    // origins that stand in for shop hosts ({ 'shop.example': 'http://127.0.0.1:8080' }) and skip the public-host checks.
+    widgetResolver,
+    widgetTestOrigins = {},
     now = () => Date.now(),
     rateLimit = 60,
 } = {}) {
@@ -58,7 +62,7 @@ export function createApp({
     const courses = db.prepare('SELECT course, COUNT(*) AS count, MIN(ms) AS bestMs FROM scores WHERE scope = ? GROUP BY course ORDER BY course');
     const admin = createAdmin({
         db, now, issuer: oidcIssuer, clientId: oidcClientId, clientSecret: oidcClientSecret, sessionSecret,
-        baseUrl: appBaseUrl, roleClient: adminRoleClient, role: adminRole,
+        baseUrl: appBaseUrl, roleClient: adminRoleClient, role: adminRole, validScope, widgetResolver, widgetTestOrigins,
     });
     const buckets = new Map();
     const send = (res, status, value, headers = {}) => {

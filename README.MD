@@ -88,7 +88,8 @@ Consoles PUT the tour slots they read from pretix (`event` is the pretix event s
 wall-clock seconds (no time zone), 1577836800–4102444800. At most 300 tours and 16384 bytes. GET and PUT both
 return `{"event":"40c3ht","tracks":[{"id":123,"startsAt":1798462200,"gleis":1}]}` sorted by `startsAt`, then id.
 
-An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there.
+An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there
+(unless an admin deletes the assignment on the [admin page](#admin-page); the id is then unseen again).
 Unseen ids are placed in start order. Each goes to the Gleis that has no departure at that time and has been
 idle longest before it, ties going to Gleis 1, so tours that start together always split. A known id with a
 changed `startsAt` keeps its Gleis. Ids missing from a report are kept. Every scope has its own map, assigned by
@@ -97,7 +98,7 @@ score submissions.
 
 ## Admin page
 
-`/admin` lets admins correct the boards. It logs in with Keycloak (OIDC authorization code flow with PKCE, state and
+`/admin` lets admins correct the boards and see every Gleis map. It logs in with Keycloak (OIDC authorization code flow with PKCE, state and
 nonce, confidential client `OAUTH_CLIENT_ID`); the id token and access token are verified against the realm's JWKS.
 Admins are users whose access token lists the role `ADMIN_ROLE` under `resource_access[ADMIN_ROLE_CLIENT]`, by
 default `realm-management` / `manage-users`, as in reports.by.vincent.mahn.ke. Anonymous visitors only get a login
@@ -105,16 +106,34 @@ button, other logged-in users "Not authorised"; neither sees any data.
 
 | Path | Purpose |
 | --- | --- |
-| GET `/admin` | Login button, "not authorised", or the boards |
+| GET `/admin` | Login button, "not authorised", or the boards (`?view=gleise`: the Gleis overview) |
 | GET `/admin/login` | Starts the login at Keycloak |
 | GET `/admin/callback` | Keycloak's redirect target (`APP_BASE_URL/admin/callback`) |
 | POST `/admin/logout` | Ends the session (local only; the Keycloak session stays) |
 | POST `/admin/scores` | Edit (`action=update`, `name`, `time`) or delete (`action=delete`) a score by `id` |
+| POST `/admin/tracks` | Delete one tour's Gleis (`action=delete`, `scope`, `event`, `id`) or a whole map (`action=delete-map`) |
 
 Admins pick the server (the host part of the scope, or "legacy (no scope)") and one of its events
 (`organizer/event`); the page then shows one table per course of that scope with rank, name, time, platform, achieved
 (console clock) and submitted (server time), both in Europe/Berlin. Name and time can be edited and entries deleted.
 An edit keeps `achievedAt` and `submittedAt`. A deleted score comes back only if a console re-submits its id.
+
+The **Gleise** tab lists every tour of the selected scope's Gleis maps (one per tracks `:event`), grouped by day and
+ordered by start: start time, tour id, title, Gleis badge, the platform that first reported it and when it was assigned.
+Above each day's table a departure board shows one column per Gleis. Start times are the consoles' wall-clock seconds
+and are shown as given (formatted as UTC, i.e. the shop's local time); assigned times are Europe/Berlin. Admins can
+delete one tour's Gleis or a whole map; a deleted tour gets a new Gleis, by the usual rule, at the next PUT, which may
+differ from the one the boards showed.
+
+Tour titles come from the shop's public pretix widget for that scope
+(`https://<scope>/widget/product_list?style=list&lang=de`): an event series' `events[]` (`subevent` → `name`, without
+the "Tag N, HH:MM" part; up to 10 pages) or a single event's `items_by_category[].items[]` (`id` → `name`). Results are
+cached for 10 minutes (failures for 1 minute). The lookup only runs for scopes in the database, only over https on the
+default port, and only for host names: IP literals, `localhost`, names without a dot and local suffixes are refused,
+and every resolved address must be public (no loopback, private, link-local, CGNAT, ULA, multicast or reserved ranges,
+also as IPv4-mapped IPv6); the connection uses exactly the checked addresses, follows no redirects and is limited to
+5 seconds and 1 MiB. Legacy scopes, local shops (e.g. `127.0.0.1:8345/…`) and failed lookups show ids only, with the
+reason in a note.
 
 The login state and the session are encrypted cookies (A256GCM, key derived from `SESSION_SECRET`), `HttpOnly`,
 `SameSite=Lax`, and `Secure` with the `__Host-` prefix when `APP_BASE_URL` is https. Sessions last 4 hours; the admin
@@ -205,7 +224,8 @@ docker build --target test .
 ```
 
 Tests use locally generated RSA keys and an injected local JWKS; the admin login runs against a fake OIDC provider
-on loopback. No Keycloak or network service is contacted. Persistence fixtures are project-relative and
+on loopback, and the title lookup against a fake pretix widget on loopback (a test-only origin override) and an
+injected DNS resolver. No Keycloak or network service is contacted. Persistence fixtures are project-relative and
 removed after testing.
 
 The repository, DNS/proxy setup, deployment and volume backup workflows,

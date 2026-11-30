@@ -54,7 +54,7 @@ const storedScore = {
 
 export const openapi = {
     openapi: '3.0.3',
-    info: { title: 'Hackertours Racing Highscores API', version: '1.2.0', description: 'Shared public leaderboard for Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server), and the Gleis assignment of tour departures shown on the consoles\' departure boards. Data is kept apart per pretix shop and event (scope). Authenticated console submissions are client-reported, not cheat-proof. The HTML admin page at /admin (Keycloak login) is not part of this API.' },
+    info: { title: 'Hackertours Racing Highscores API', version: '1.2.0', description: 'Shared public leaderboard for Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server), and the Gleis assignment of tour departures shown on the consoles\' departure boards. Data is kept apart per pretix shop and event (scope). Authenticated console submissions are client-reported, not cheat-proof. The HTML admin page at /admin (Keycloak login; scores and the Gleis overview) is not part of this API.' },
     servers: [{ url: '/' }],
     components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } }, schemas: { Score: score, Submission: submission, StoredScore: storedScore, TourList: tourList, TrackMap: trackMap } },
     paths: {

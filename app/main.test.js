@@ -7,6 +7,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
+import { publicAddress, widgetUrl } from './admin.js';
 
 const issuer = 'https://keycloak.example/realms/test';
 const nowSeconds = 1792956000;
@@ -383,7 +384,7 @@ async function adminFixture(t, options = {}) {
     return { ...app, sso };
 }
 // The app's base URL is only known after listen, so the fixture starts a second app on the same database when needed.
-async function adminApp(t) {
+async function adminApp(t, options = {}) {
     const directory = `.test-data-admin-${process.pid}-${randomUUID()}`;
     mkdirSync(directory);
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -395,7 +396,7 @@ async function adminApp(t) {
     const server = createApp({
         databasePath, issuer, console3ds: 'console-3ds', consoleXbox: 'console-xbox', consoleSwitch: 'console-switch', consoleGba: 'console-gba',
         jwks, now: () => nowSeconds * 1000, oidcIssuer: sso.issuer, oidcClientId: 'highscores-admin', oidcClientSecret: 'admin-secret',
-        sessionSecret: 'test-session-secret-of-at-least-32-characters', appBaseUrl: `http://127.0.0.1:${port}`,
+        sessionSecret: 'test-session-secret-of-at-least-32-characters', appBaseUrl: `http://127.0.0.1:${port}`, ...options,
     });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
@@ -424,7 +425,19 @@ async function adminApp(t) {
         method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: base, ...(cookie ? { Cookie: cookie } : {}), ...headers },
     });
-    return { base, post, sso, login, session, page, csrfOf, submit, databasePath };
+    const putTracks = async (scope, tours, event = '40c3ht', azp = 'console-3ds') => {
+        const query = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+        const response = await fetch(`${base}/api/tracks/${event}${query}`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await token(azp)}` }, body: JSON.stringify({ tours }),
+        });
+        assert.equal(response.status, 200);
+        return response.json();
+    };
+    const submitTracks = (cookie, fields, headers = {}) => fetch(`${base}/admin/tracks`, {
+        method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: base, ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    });
+    return { base, post, sso, login, session, page, csrfOf, submit, databasePath, putTracks, submitTracks };
 }
 const seedScores = async post => {
     for (const [index, [course, name, ms, scope]] of [
@@ -599,4 +612,235 @@ test('admin: cookies are Secure and __Host- prefixed for an https base URL', asy
     assert.equal(start.status, 302);
     assert.equal(new URL(start.headers.get('location')).searchParams.get('redirect_uri'), 'https://highscores.example/admin/callback');
     assert.match(start.headers.getSetCookie()[0], /^__Host-ht_admin_flow=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600; Secure$/);
+});
+
+// A local stand-in for a pretix shop's public widget: an event series (two pages), a single event and broken answers.
+async function fakeWidget(t) {
+    const requests = [];
+    const series = page => page === '2' ?
+        { list_type: 'list', has_more_events: false, events: [{ subevent: 7003, name: 'Flora: Tag 2, 10:00 (Deutsch)', date_range: 'Mo, 28. Dezember 2026 10:00' }] } :
+        { list_type: 'list', has_more_events: true, events: [
+            { subevent: 7001, name: 'Alsterdampfer St. Georg: Tag 1, 16:30 (Deutsch)' },
+            { subevent: 7002, name: 'Women’s work in the harbor & <at> sea: Tag 1, 16:30 (English)' },
+        ] };
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://localhost');
+        requests.push(url.pathname + url.search);
+        const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(typeof value === 'string' ? value : JSON.stringify(value)); };
+        if (url.searchParams.get('style') !== 'list' || url.searchParams.get('lang') !== 'de') return json(400, {});
+        switch (url.pathname) {
+            case '/hackertours/40c3ht/widget/product_list': return json(200, series(url.searchParams.get('page')));
+            case '/pretix/hackertours/40c3single/widget/product_list':
+                return json(200, { items_by_category: [{ items: [{ id: 10, name: 'Day 1: 14:15 – DESY (English)' }, { id: 20, name: 'Day 1: 14:30 – Senderkombinat' }] }] });
+            case '/hackertours/broken/widget/product_list': return json(500, {});
+            case '/hackertours/garbage/widget/product_list': return json(200, '<html>');
+            case '/hackertours/huge/widget/product_list': return json(200, JSON.stringify({ events: [], pad: 'x'.repeat(1100000) }));
+            case '/hackertours/redirect/widget/product_list': res.writeHead(302, { Location: 'http://127.0.0.1:1/' }); return res.end();
+            default: return json(404, {});
+        }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    return { origin: `http://127.0.0.1:${server.address().port}`, requests };
+}
+const wallClock = (day, hour, minute = 0) => Date.UTC(2026, 11, 26 + day, hour, minute) / 1000;
+const gleisApp = async t => {
+    const widget = await fakeWidget(t);
+    const resolved = [];
+    const addresses = {
+        'internal.example.com': [{ address: '10.1.2.3', family: 4 }],
+        'mixed.example.com': [{ address: '93.184.216.34', family: 4 }, { address: '::1', family: 6 }],
+        'mapped.example.com': [{ address: '::ffff:127.0.0.1', family: 6 }],
+        'cgnat.example.com': [{ address: '100.64.0.1', family: 4 }],
+        'ula.example.com': [{ address: 'fd00::1', family: 6 }],
+    };
+    const app = await adminApp(t, {
+        widgetTestOrigins: { 'shop.example': widget.origin },
+        // Never reaches DNS: every name resolves to a private address or fails.
+        widgetResolver: async hostname => {
+            resolved.push(hostname);
+            if (addresses[hostname]) return addresses[hostname];
+            throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' });
+        },
+    });
+    return { ...app, widget, resolved };
+};
+const gleisPage = async (app, cookie, scope) => {
+    const [server, ...rest] = scope.split('/');
+    const event = rest.slice(-2).join('/');
+    const prefix = rest.slice(0, -2);
+    const response = await app.page(cookie, `?${new URLSearchParams({ server: [server, ...prefix].join('/'), event, view: 'gleise' })}`);
+    assert.equal(response.status, 200);
+    return response.text();
+};
+const seriesScope = 'shop.example/hackertours/40c3ht';
+
+test('admin Gleise: anonymous users and non-admins see no Gleis map and cannot delete', async t => {
+    const app = await gleisApp(t);
+    await app.putTracks(seriesScope, [{ id: 7001, startsAt: wallClock(1, 16, 30) }]);
+    const query = `?server=shop.example&event=${encodeURIComponent('hackertours/40c3ht')}&view=gleise`;
+    const anonymous = await (await app.page(undefined, query)).text();
+    assert.doesNotMatch(anonymous, /7001|Gleis 1|Alsterdampfer/);
+    const plain = await app.session(plainUser);
+    const denied = await app.page(plain, query);
+    assert.equal(denied.status, 403);
+    const deniedHtml = await denied.text();
+    assert.doesNotMatch(deniedHtml, /7001|Gleis 1|Alsterdampfer|<table/);
+    const fields = { scope: seriesScope, event: '40c3ht', id: '7001', action: 'delete' };
+    assert.equal((await app.submitTracks(undefined, { ...fields, csrf: 'x' })).status, 401);
+    assert.equal((await app.submitTracks(plain, { ...fields, csrf: app.csrfOf(deniedHtml) })).status, 403);
+    assert.equal((await app.submitTracks(plain, { ...fields, action: 'delete-map', csrf: app.csrfOf(deniedHtml) })).status, 403);
+    assert.equal(app.widget.requests.length, 0, 'no title lookup without an admin');
+    assert.equal((await (await fetch(`${app.base}/api/tracks/40c3ht?scope=${seriesScope}`)).json()).tracks.length, 1);
+});
+
+test('admin Gleise: tours grouped by day with Gleis badges, boards and series titles', async t => {
+    const app = await gleisApp(t);
+    await app.putTracks(seriesScope, [
+        { id: 7001, startsAt: wallClock(1, 16, 30) }, { id: 7002, startsAt: wallClock(1, 16, 30) },
+        { id: 7003, startsAt: wallClock(2, 10) }, { id: 7999, startsAt: wallClock(1, 12) },
+    ], '40c3ht', 'console-switch');
+    const cookie = await app.session(adminUser);
+    const html = await gleisPage(app, cookie, seriesScope);
+    // The server list includes scopes that only have a Gleis map, and the tab is kept in the selection form.
+    assert.match(html, /<option value="shop.example" selected>shop.example<\/option>/);
+    assert.match(html, /<input type="hidden" name="view" value="gleise">/);
+    assert.match(html, /<a href="[^"]*view=gleise[^"]*" aria-current="page">Gleise<\/a>/);
+    assert.deepEqual([...html.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]), ['Sun, 27 Dec 2026', 'Mon, 28 Dec 2026']);
+    const rows = [...html.matchAll(/<tr><td>(\d\d:\d\d)<\/td><td>(\d+)<\/td><td>([^<]*)<\/td><td><span class="gleis g(\d)">Gleis \d<\/span><\/td>\s*<td>(\w+)<\/td><td>([^<]+)<\/td>/g)]
+        .map(match => match.slice(1));
+    // Start times are the wall-clock seconds as given (not converted); assigned is Europe/Berlin (CET on 2026-10-25).
+    assert.deepEqual(rows, [
+        ['12:00', '7999', '–', '1', 'switch', '2026-10-25 20:20:00'],
+        ['16:30', '7002', 'Women’s work in the harbor &#38; &#60;at&#62; sea (English)', '1', 'switch', '2026-10-25 20:20:00'],
+        ['16:30', '7001', 'Alsterdampfer St. Georg (Deutsch)', '2', 'switch', '2026-10-25 20:20:00'],
+        ['10:00', '7003', 'Flora (Deutsch)', '1', 'switch', '2026-10-25 20:20:00'],
+    ]);
+    // A departure board per day with one column per Gleis.
+    const firstDay = html.slice(html.indexOf('<h3>Sun'), html.indexOf('<h3>Mon'));
+    const boards = [...firstDay.matchAll(/<section><h4><span class="gleis g(\d)">[^<]*<\/span><\/h4><ol>(.*?)<\/ol><\/section>/g)]
+        .map(match => [match[1], [...match[2].matchAll(/<li><time>([^<]+)<\/time>([^<]+)<\/li>/g)].map(li => `${li[1]} ${li[2]}`)]);
+    assert.deepEqual(boards, [
+        ['1', ['12:00 #7999', '16:30 Women’s work in the harbor &#38; &#60;at&#62; sea (English)']],
+        ['2', ['16:30 Alsterdampfer St. Georg (Deutsch)']],
+    ]);
+    assert.match(html, /event series listing/);
+    assert.match(html, /gets a new Gleis at the next console report \(PUT\)/);
+    assert.deepEqual(app.widget.requests, ['/hackertours/40c3ht/widget/product_list?style=list&lang=de', '/hackertours/40c3ht/widget/product_list?style=list&lang=de&page=2']);
+    // Titles are cached.
+    await gleisPage(app, cookie, seriesScope);
+    assert.equal(app.widget.requests.length, 2);
+    // The scores tab of the same scope has no scores, and no lookup happens there.
+    assert.match(await (await app.page(cookie, '?server=shop.example&event=hackertours%2F40c3ht')).text(), /No scores for this event\./);
+});
+
+test('admin Gleise: titles of a single event and fallbacks to ids when the lookup fails', async t => {
+    const app = await gleisApp(t);
+    const single = 'shop.example/pretix/hackertours/40c3single';
+    await app.putTracks(single, [{ id: 10, startsAt: wallClock(1, 14, 15) }, { id: 20, startsAt: wallClock(1, 14, 30) }]);
+    const cookie = await app.session(adminUser);
+    const html = await gleisPage(app, cookie, single);
+    assert.match(html, /<td>10<\/td><td>Day 1: 14:15 – DESY \(English\)<\/td>/);
+    assert.match(html, /<td>20<\/td><td>Day 1: 14:30 – Senderkombinat<\/td>/);
+    assert.match(html, /single event listing/);
+    for (const [event, reason] of [['broken', /the shop answered HTTP 500/], ['garbage', /no valid JSON/], ['huge', /too large/],
+        ['redirect', /HTTP 302/], ['missing', /HTTP 404/]]) {
+        const scope = `shop.example/hackertours/${event}`;
+        await app.putTracks(scope, [{ id: 7001, startsAt: wallClock(1, 16, 30) }]);
+        const fallback = await gleisPage(app, cookie, scope);
+        assert.match(fallback, /Tour titles unavailable \(([^)]*)\); showing tour ids only\./, event);
+        assert.match(fallback, reason, event);
+        assert.match(fallback, /<td>7001<\/td><td>–<\/td><td><span class="gleis g1">Gleis 1<\/span>/, event);
+    }
+    // Legacy maps name no shop.
+    await app.putTracks(undefined, [{ id: 5, startsAt: wallClock(1, 9) }]);
+    const legacy = await (await app.page(cookie, '?server=&event=&view=gleise')).text();
+    assert.match(legacy, /Tour titles unavailable \(the legacy scope names no shop\)/);
+    assert.match(legacy, /<td>09:00<\/td><td>5<\/td><td>–<\/td>/);
+});
+
+test('admin Gleise: the title lookup refuses IP literals, local names, other ports and private addresses', async t => {
+    const app = await gleisApp(t);
+    const cookie = await app.session(adminUser);
+    for (const [scope, reason] of [
+        ['127.0.0.1:8345/hackertours/40c3ht', /127\.0\.0\.1 is an IP address/],
+        ['0x7f.1/hackertours/40c3ht', /is an IP address/],
+        ['2130706433.example/hackertours/40c3ht', /ENOTFOUND/],
+        ['localhost/hackertours/40c3ht', /localhost is not a public host name/],
+        ['pretix.localhost/hackertours/40c3ht', /is not a public host name/],
+        ['intranet/hackertours/40c3ht', /intranet is not a public host name/],
+        ['shop.example:8443/hackertours/40c3ht', /only shops on the default https port/],
+        ['internal.example.com/hackertours/40c3ht', /internal\.example\.com resolves to a private or reserved address/],
+        ['mixed.example.com/hackertours/40c3ht', /resolves to a private or reserved address/],
+        ['mapped.example.com/hackertours/40c3ht', /resolves to a private or reserved address/],
+        ['cgnat.example.com/hackertours/40c3ht', /resolves to a private or reserved address/],
+        ['ula.example.com/hackertours/40c3ht', /resolves to a private or reserved address/],
+    ]) {
+        await app.putTracks(scope, [{ id: 1, startsAt: wallClock(1, 10) }]);
+        const html = await gleisPage(app, cookie, scope);
+        assert.match(html, reason, scope);
+        assert.match(html, /showing tour ids only/, scope);
+    }
+    // Only names that passed the host checks were resolved, and nothing reached a test origin.
+    assert.deepEqual(app.resolved.sort(), ['2130706433.example', 'cgnat.example.com', 'internal.example.com', 'mapped.example.com', 'mixed.example.com', 'ula.example.com']);
+    assert.equal(app.widget.requests.length, 0);
+    // Scopes that are not in the database are never looked up: the page falls back to a known server.
+    await (await app.page(cookie, `?server=evil.example.com&event=${encodeURIComponent('hackertours/40c3ht')}&view=gleise`)).text();
+    assert.ok(!app.resolved.includes('evil.example.com'));
+});
+
+test('admin Gleise: deleting a tour or a whole map needs the CSRF token and frees the tours for a new Gleis', async t => {
+    const app = await gleisApp(t);
+    const tours = [{ id: 7001, startsAt: wallClock(1, 16, 30) }, { id: 7002, startsAt: wallClock(1, 16, 30) }, { id: 7003, startsAt: wallClock(2, 10) }];
+    await app.putTracks(seriesScope, tours);
+    await app.putTracks('shop.example/hackertours/other', tours);
+    const cookie = await app.session(adminUser);
+    const html = await gleisPage(app, cookie, seriesScope);
+    const csrf = app.csrfOf(html);
+    assert.match(html, /<form method="post" action="\/admin\/tracks" data-confirm="Delete the Gleis of tour 7001\?[^"]*">/);
+    const other = await app.session(adminUser);
+    const otherCsrf = app.csrfOf(await (await app.page(other)).text());
+    const remove = { scope: seriesScope, event: '40c3ht', id: '7001', action: 'delete' };
+    for (const [fields, headers] of [[remove, {}], [{ ...remove, csrf: 'guess' }, {}], [{ ...remove, csrf: otherCsrf }, {}],
+        [{ ...remove, csrf }, { Origin: 'https://evil.example' }], [{ ...remove, csrf }, { 'Sec-Fetch-Site': 'cross-site' }]]) {
+        assert.equal((await app.submitTracks(cookie, fields, headers)).status, 403, JSON.stringify([fields, headers]));
+    }
+    for (const fields of [{ ...remove, scope: 'Not A Scope' }, { ...remove, event: '../x' }, { ...remove, id: 'abc' }, { ...remove, id: '' }, { ...remove, action: 'move' }]) {
+        assert.equal((await app.submitTracks(cookie, { ...fields, csrf })).status, 400, JSON.stringify(fields));
+    }
+    assert.equal((await app.submitTracks(cookie, { ...remove, id: '9999', csrf })).status, 404);
+    const map = async scope => Object.fromEntries((await (await fetch(`${app.base}/api/tracks/40c3ht?scope=${scope}`)).json()).tracks.map(row => [row.id, row.gleis]));
+    assert.deepEqual(await map(seriesScope), { 7001: 1, 7002: 2, 7003: 1 });
+    const deleted = await app.submitTracks(cookie, { ...remove, csrf });
+    assert.equal(deleted.status, 303);
+    assert.equal(deleted.headers.get('location'), '/admin?server=shop.example&event=hackertours%2F40c3ht&view=gleise&done=tour-deleted');
+    assert.deepEqual(await map(seriesScope), { 7002: 2, 7003: 1 });
+    assert.match(await (await app.page(cookie, deleted.headers.get('location').slice('/admin'.length))).text(), /Gleis assignment deleted\./);
+    // The next report assigns the deleted tour again by the usual rule (Gleis 2 is busy at 16:30).
+    assert.equal((await app.putTracks(seriesScope, tours)).tracks.find(row => row.id === 7001).gleis, 1);
+    const wiped = await app.submitTracks(cookie, { scope: seriesScope, event: '40c3ht', action: 'delete-map', csrf });
+    assert.equal(wiped.status, 303);
+    assert.equal(wiped.headers.get('location'), '/admin?server=shop.example&event=hackertours%2F40c3ht&view=gleise&done=map-deleted');
+    assert.deepEqual(await map(seriesScope), {});
+    assert.equal((await app.submitTracks(cookie, { scope: seriesScope, event: '40c3ht', action: 'delete-map', csrf })).status, 404);
+    // Other scopes keep their maps.
+    assert.deepEqual(await map('shop.example/hackertours/other'), { 7001: 1, 7002: 2, 7003: 1 });
+});
+
+test('admin Gleise: public address and widget URL checks', () => {
+    for (const address of ['212.12.48.125', '8.8.8.8', '172.32.0.1', '2a00:14b0:4200:3000:125::1', '2606:4700::1', '::ffff:8.8.8.8']) {
+        assert.equal(publicAddress(address), true, address);
+    }
+    for (const address of ['0.0.0.0', '10.0.0.1', '100.64.1.1', '127.0.0.1', '169.254.169.254', '172.16.0.1', '192.168.1.1', '224.0.0.1',
+        '255.255.255.255', '::', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '64:ff9b::a00:1', '2002:7f00:1::',
+        'fd12::1', 'fe80::1', 'ff02::1', 'not-an-address']) {
+        assert.equal(publicAddress(address), false, address);
+    }
+    assert.equal(widgetUrl('tickets.hamburg.ccc.de/hackertours/40c3ht').url.href,
+        'https://tickets.hamburg.ccc.de/hackertours/40c3ht/widget/product_list?style=list&lang=de');
+    assert.equal(widgetUrl('shop.example/pretix/~sub/org/event').url.href, 'https://shop.example/pretix/~sub/org/event/widget/product_list?style=list&lang=de');
+    assert.throws(() => widgetUrl('shop.example/../org/event'), /no shop path/);
+    assert.throws(() => widgetUrl('shop.example/org'), /no shop path/);
+    assert.throws(() => widgetUrl('shop.example:443x/org/event'), /no valid host/);
 });
