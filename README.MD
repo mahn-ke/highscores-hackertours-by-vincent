@@ -88,6 +88,12 @@ Consoles PUT the tour slots they read from pretix (`event` is the pretix event s
 wall-clock seconds (no time zone), 1577836800–4102444800. At most 300 tours and 16384 bytes. GET and PUT both
 return `{"event":"40c3ht","tracks":[{"id":123,"startsAt":1798462200,"gleis":1}]}` sorted by `startsAt`, then id.
 
+A track may later also carry two optional strings, which the service does not send yet (the consoles show demo
+stand-ins until it does): `badge`, the text of the tour's CCC hub badge QR code (a redeem link
+`https://events.ccc.de/congress/2026/hub/me/redeem_badge/<token>/`), and `badgeImage`, an https URL of that badge's
+image (PNG or JPEG, square; the hub API's `image.url` of the badge, 256–512 px), which the boards show with the QR while
+the tour departs. Clients must ignore fields they don't know.
+
 An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there
 (unless an admin deletes the assignment on the [admin page](#admin-page); the id is then unseen again).
 Unseen ids are placed in start order (then id). Each goes to **Gleis 1** unless a tour there departs less than 15
