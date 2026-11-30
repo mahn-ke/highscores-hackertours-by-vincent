@@ -497,6 +497,9 @@ test('admin: lists every course of the selected server and event with Berlin tim
     const response = await app.page(cookie);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-security-policy'), /default-src 'none'/);
+    // same-origin: browsers then send the page's Origin with its forms (no-referrer made it "null", and every
+    // edit was refused as cross-site).
+    assert.equal(response.headers.get('referrer-policy'), 'same-origin');
     const html = await response.text();
     // Servers: legacy first, then the hosts; the legacy scope is selected by default.
     assert.deepEqual([...html.matchAll(/<select name="server"[^>]*>(.*?)<\/select>/gs)][0][1].match(/<option[^>]*>[^<]*/g),

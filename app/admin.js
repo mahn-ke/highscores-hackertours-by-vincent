@@ -248,7 +248,7 @@ export function createAdmin({
     const page = (res, status, title, body, { nonce = random(), headers = {} } = {}) => {
         res.writeHead(status, {
             'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+            'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
             'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
             ...headers,
         });
