@@ -12,11 +12,25 @@ The complete machine-readable API is available at `/openapi.json`.
 | Method | Path | Authentication | Result |
 | --- | --- | --- | --- |
 | GET | `/healthz` | None | `{"status":"ok"}` after a database read |
-| GET | `/api/scores/:course[?limit=N]` | None | All scores, or the first N |
-| GET | `/api/courses` | None | `[{"course":"ccchh","count":1,"bestMs":12345}]`, sorted by course |
+| GET | `/api/scores/:course[?limit=N][&scope=S]` | None | All scores, or the first N |
+| GET | `/api/courses[?scope=S]` | None | `[{"course":"ccchh","count":1,"bestMs":12345}]`, sorted by course |
 | POST | `/api/scores` | Bearer access token | 201 for a new score, 200 for an existing id |
-| GET | `/api/tracks/:event` | None | Gleis of every known tour slot of a pretix event |
-| PUT | `/api/tracks/:event` | Bearer access token | Report tour slots; returns the event's Gleis map |
+| GET | `/api/tracks/:event[?scope=S]` | None | Gleis of every known tour slot of a pretix event |
+| PUT | `/api/tracks/:event[?scope=S]` | Bearer access token | Report tour slots; returns the event's Gleis map |
+
+### Scopes
+
+Scores and Gleis maps are kept apart per pretix shop and event, so switching an app between two shops (e.g. the live
+shop and a local test instance) or two events never mixes their data. The **scope** is
+`<host>[:<port>][<path prefix>]/<organizer>/<event>` in lowercase, built by the app from its pretix `base_url` without
+scheme, user info, query, fragment or default port, e.g. `tickets.hamburg.ccc.de/hackertours/40c3ht`. It must match
+`^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._~-]+)*/[a-z0-9._-]+/[a-z0-9._-]+$` and be at most 200 bytes.
+
+Reads and tracks reports take it as `?scope=` (at most once); score submissions as the optional body field `scope`.
+Requests **without** a scope use the legacy scope: the data released console apps have always seen, unchanged. Each
+scope has its own rankings, course list and Gleis map. Score ids stay unique across scopes: re-posting an id returns
+the stored row, whatever scope the retry names. Databases of earlier versions are migrated in place on start;
+their rows belong to the legacy scope.
 
 Scores are ordered by `ms ASC`, then `achievedAt ASC`, then canonical id for
 otherwise exact ties. Unknown courses return `[]`. `limit` must occur at most once
@@ -28,7 +42,7 @@ GET returns exactly:
 ```
 
 POST accepts `Content-Type: application/json`, at most 4096 bytes, with **only**
-these five fields:
+these five fields and the optional `scope`:
 
 ```json
 {"id":"12345678-1234-4234-8234-123456789abc","course":"ccchh","name":"VIM","ms":12345,"achievedAt":1792956000}
@@ -41,10 +55,11 @@ these five fields:
 | name | Initials matching `^[A-Z0-9._-]{1,3}$` |
 | ms | Integer 1–5999999 inclusive |
 | achievedAt | Integer Unix **seconds**, at least 1577836800 (2020-01-01), no later than server time +300 seconds |
+| scope | Optional; see [Scopes](#scopes). Omitted for the legacy scope |
 
 Keep the same id across retries. After validating the request, a duplicate id
 returns the original row unchanged, even when the new valid fields differ.
-Both 200 and 201 return `{id,course,name,ms,platform,achievedAt}`. The platform is
+Both 200 and 201 return `{id,scope,course,name,ms,platform,achievedAt}` (`scope` is `""` for the legacy scope). The platform is
 assigned exclusively from the token's `azp` claim (`3ds`, `xbox`, `switch` or `gba`); never send it
 in the body. Sync the console clock before submitting; do not send milliseconds
 for `achievedAt`.
@@ -72,7 +87,8 @@ return `{"event":"40c3ht","tracks":[{"id":123,"startsAt":1798462200,"gleis":1}]}
 An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there.
 Unseen ids are placed in start order. Each goes to the Gleis that has no departure at that time and has been
 idle longest before it, ties going to Gleis 1, so tours that start together always split. A known id with a
-changed `startsAt` keeps its Gleis. Ids missing from a report are kept. PUT shares the per-client quota with
+changed `startsAt` keeps its Gleis. Ids missing from a report are kept. Every scope has its own map, assigned by
+the same rule, so equal tour lists on two shops get equal Gleise. PUT shares the per-client quota with
 score submissions.
 
 ## Console authentication

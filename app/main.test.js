@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdirSync, rmSync } from 'node:fs';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
+import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
 
 const issuer = 'https://keycloak.example/realms/test';
@@ -197,4 +198,100 @@ test('tracks survive closing and reopening the service', async t => {
     await new Promise(resolve => { first.server.closeAllConnections(); first.server.close(resolve); });
     const second = await fixture(t, { databasePath });
     assert.deepEqual(await (await fetch(`${second.base}/api/tracks/40c3ht`)).json(), before);
+});
+
+const shop = 'tickets.hamburg.ccc.de/hackertours/40c3ht';
+const localShop = '127.0.0.1:8345/hackertours/40c3ht';
+const validScopeExamples = [shop, localShop, 'pretix.by.vincent.mahn.ke/hackertours/39c3ht', `shop.example:8443/pretix/~sub/org/${'e'.repeat(160)}`];
+
+test('scopes: scores and courses are separate per shop, requests without a scope stay legacy', async t => {
+    const { base, post } = await fixture(t);
+    assert.equal((await post()).status, 201);
+    const scoped = await post({ ...valid, id: 'a'.repeat(32), ms: 999, scope: shop });
+    assert.equal(scoped.status, 201);
+    assert.equal((await scoped.json()).scope, shop);
+    assert.equal((await post({ ...valid, id: 'b'.repeat(32), ms: 888, scope: localShop })).status, 201);
+    const board = async query => (await (await fetch(`${base}/api/scores/ccchh${query}`)).json()).map(row => row.ms);
+    assert.deepEqual(await board(''), [12345]);
+    assert.deepEqual(await board(`?scope=${encodeURIComponent(shop)}`), [999]);
+    assert.deepEqual(await board(`?scope=${localShop}&limit=5`), [888]);
+    assert.deepEqual(await board('?scope=pretix.example/other/event'), []);
+    const courses = async query => (await (await fetch(`${base}/api/courses${query}`)).json());
+    assert.deepEqual(await courses(''), [{ course: 'ccchh', count: 1, bestMs: 12345 }]);
+    assert.deepEqual(await courses(`?scope=${shop}`), [{ course: 'ccchh', count: 1, bestMs: 999 }]);
+    // An id stays one score: resubmitting it under another scope returns the stored row.
+    const again = await post({ ...valid, scope: shop });
+    assert.equal(again.status, 200);
+    assert.equal((await again.json()).scope, '');
+    for (const scope of ['', 'Tickets.example/a/b', 'host/event', 'host/a/b/', 'https://host/a/b', 'host:123456/a/b', `${'a'.repeat(191)}/org/event`, null, 1]) {
+        assert.equal((await post({ ...valid, id: 'c'.repeat(32), scope })).status, 400, JSON.stringify(scope));
+    }
+    for (const query of ['?scope=', '?scope=HOST/a/b', `?scope=${shop}&scope=${shop}`, '?scope=host%2Fa']) {
+        assert.equal((await fetch(`${base}/api/scores/ccchh${query}`)).status, 400, query);
+        assert.equal((await fetch(`${base}/api/courses${query}`)).status, 400, query);
+        assert.equal((await fetch(`${base}/api/tracks/40c3ht${query}`)).status, 400, query);
+    }
+    assert.deepEqual(await board(''), [12345]);
+});
+
+test('scopes: every documented scope shape is accepted', async t => {
+    const { base, post } = await fixture(t);
+    for (const [index, scope] of validScopeExamples.entries()) {
+        assert.equal((await post({ ...valid, id: String(index).repeat(32), scope })).status, 201, scope);
+        assert.equal((await (await fetch(`${base}/api/scores/ccchh?scope=${encodeURIComponent(scope)}`)).json()).length, 1, scope);
+    }
+});
+
+test('scopes: Gleis maps are separate per shop and follow the same rule', async t => {
+    const { base } = await fixture(t);
+    const auth = await token();
+    const put = (tours, query = '') => fetch(`${base}/api/tracks/40c3ht${query}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth}` }, body: JSON.stringify({ tours }),
+    });
+    const tours = [{ id: 1, startsAt: nowSeconds }, { id: 2, startsAt: nowSeconds }, { id: 3, startsAt: nowSeconds + 900 }];
+    const legacy = await (await put(tours)).json();
+    // The local shop reuses item 1 for a later tour: it must not see or move the live shop's Gleise.
+    const local = await (await put([{ id: 1, startsAt: nowSeconds + 1800 }], `?scope=${localShop}`)).json();
+    assert.deepEqual(local, { event: '40c3ht', tracks: [{ id: 1, startsAt: nowSeconds + 1800, gleis: 1 }] });
+    const live = await (await put(tours, `?scope=${encodeURIComponent(shop)}`)).json();
+    assert.deepEqual(live, legacy, 'equal tour lists get equal Gleise on every shop');
+    assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht`)).json(), legacy);
+    assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht?scope=${localShop}`)).json(), local);
+    assert.deepEqual((await (await fetch(`${base}/api/tracks/40c3ht?scope=pretix.example/x/y`)).json()).tracks, []);
+    assert.equal((await put(tours, '?scope=bad')).status, 400);
+});
+
+test('migrates a database of the unscoped version in place', async t => {
+    const directory = `.test-data-migration-${process.pid}`;
+    mkdirSync(directory);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/scores.sqlite`;
+    const old = new DatabaseSync(databasePath);
+    old.exec(`PRAGMA journal_mode = WAL;
+        CREATE TABLE scores (
+            id TEXT PRIMARY KEY, course TEXT NOT NULL, name TEXT NOT NULL,
+            ms INTEGER NOT NULL, platform TEXT NOT NULL, achievedAt INTEGER NOT NULL
+        );
+        CREATE INDEX scores_ranking ON scores(course, ms, achievedAt, id);
+        CREATE TABLE tracks (
+            event TEXT NOT NULL, itemId INTEGER NOT NULL, startsAt INTEGER NOT NULL, gleis INTEGER NOT NULL,
+            platform TEXT NOT NULL, assignedAt INTEGER NOT NULL, PRIMARY KEY (event, itemId)
+        );`);
+    old.prepare('INSERT INTO scores VALUES (?, ?, ?, ?, ?, ?)').run('9'.repeat(32), 'ccchh', 'OLD', 4242, 'xbox', nowSeconds - 86400);
+    old.prepare('INSERT INTO tracks VALUES (?, ?, ?, ?, ?, ?)').run('40c3ht', 5, nowSeconds, 2, '3ds', nowSeconds - 60);
+    old.close();
+    const { base, post } = await fixture(t, { databasePath });
+    assert.deepEqual(await (await fetch(`${base}/api/scores/ccchh`)).json(), [{ name: 'OLD', ms: 4242, platform: 'xbox', achievedAt: nowSeconds - 86400 }]);
+    assert.deepEqual(await (await fetch(`${base}/api/scores/ccchh?scope=${shop}`)).json(), []);
+    assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht`)).json(), { event: '40c3ht', tracks: [{ id: 5, startsAt: nowSeconds, gleis: 2 }] });
+    const resubmitted = await post({ id: '9'.repeat(32), course: 'ccchh', name: 'OLD', ms: 4242, achievedAt: nowSeconds - 86400 });
+    assert.equal(resubmitted.status, 200);
+    assert.equal((await resubmitted.json()).scope, '');
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${await token()}` };
+    const scoped = await fetch(`${base}/api/tracks/40c3ht?scope=${shop}`, { method: 'PUT', headers, body: JSON.stringify({ tours: [{ id: 5, startsAt: nowSeconds }] }) });
+    assert.deepEqual((await scoped.json()).tracks, [{ id: 5, startsAt: nowSeconds, gleis: 1 }]);
+    const check = new DatabaseSync(databasePath, { readOnly: true });
+    t.after(() => check.close());
+    assert.deepEqual(check.prepare("SELECT name FROM pragma_index_info('sqlite_autoindex_tracks_1')").all().map(row => row.name), ['scope', 'event', 'itemId']);
+    assert.deepEqual(check.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'scores_%'").all().map(row => row.name), ['scores_scope_ranking']);
 });
