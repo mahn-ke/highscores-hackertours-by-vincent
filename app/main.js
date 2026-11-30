@@ -14,6 +14,9 @@ const idPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]
 const earliestAchievement = 1577836800; // 2020-01-01, well before either console port.
 const latestDeparture = 4102444800; // 2100-01-01; tour start times are the consoles' local wall-clock seconds.
 const maxTours = 300;
+// The 3DS's clock has no time zone: it runs on local time, so its scores arrive up to 14 hours (the furthest zone,
+// UTC+14) ahead of the server's clock. submittedAt is the server's own time.
+const latestClockAhead = 14 * 3600 + 300;
 const gleise = [1, 2];
 const departureWindow = 15 * 60; // a board shows a tour until 15 minutes after its start
 
@@ -222,7 +225,7 @@ export function createApp({
                 typeof body.course !== 'string' || !coursePattern.test(body.course) ||
                 typeof body.name !== 'string' || !/^[A-Z0-9._-]{1,3}$/.test(body.name) ||
                 !Number.isInteger(body.ms) || body.ms < 1 || body.ms > 5999999 ||
-                !Number.isInteger(body.achievedAt) || body.achievedAt < earliestAchievement || body.achievedAt > Math.floor(now() / 1000) + 300) {
+                !Number.isInteger(body.achievedAt) || body.achievedAt < earliestAchievement || body.achievedAt > Math.floor(now() / 1000) + latestClockAhead) {
                 return send(res, 400, { error: 'Invalid score fields' });
             }
             // Canonicalize both accepted UUID spellings to the same idempotency key (unique across scopes).

@@ -58,7 +58,7 @@ these five fields and the optional `scope`:
 | course | Shared racemap venue id matching `^[a-z0-9_-]{1,31}$` |
 | name | Initials matching `^[A-Z0-9._-]{1,3}$` |
 | ms | Integer 1–5999999 inclusive |
-| achievedAt | Integer Unix **seconds**, at least 1577836800 (2020-01-01), no later than server time +300 seconds |
+| achievedAt | Integer Unix **seconds**, at least 1577836800 (2020-01-01), no later than server time +14 h +300 seconds (the 3DS clock runs on local time without a time zone; `submittedAt` is the server's own time) |
 | scope | Optional; see [Scopes](#scopes). Omitted for the legacy scope |
 
 Keep the same id across retries. After validating the request, a duplicate id

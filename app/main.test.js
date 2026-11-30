@@ -62,6 +62,16 @@ test('public endpoints, ranking, platform attribution and idempotency', async t 
     assert.deepEqual(await (await fetch(`${base}/api/courses`)).json(), [{ course: 'another', count: 1, bestMs: 12345 }, { course: 'ccchh', count: 5, bestMs: 1000 }]);
 });
 
+test('accept a 3DS score whose local clock runs ahead of the server', async t => {
+    const { base, post } = await fixture(t);
+    // The 3DS's clock has no time zone: in Germany its time is an hour (in summer two) ahead of the server's UTC.
+    const ahead = { ...valid, id: 'c'.repeat(32), achievedAt: nowSeconds + 3600 };
+    assert.equal((await post(ahead)).status, 201);
+    const [row] = await (await fetch(`${base}/api/scores/${valid.course}`)).json();
+    assert.equal(row.achievedAt, nowSeconds + 3600);
+    assert.equal(row.submittedAt, nowSeconds);
+});
+
 test('reject malformed submissions and invalid limits without inserting rows', async t => {
     const { base, post } = await fixture(t);
     const cases = [null, [], 1, {}, { ...valid, extra: true }, { ...valid, platform: '3ds' },
@@ -69,7 +79,7 @@ test('reject malformed submissions and invalid limits without inserting rows', a
         ...['UPPER', '../oops', 'a'.repeat(32), null].map(course => ({ ...valid, course })),
         ...['', 'abcd', 'abc', 'A B', '😀', 1].map(name => ({ ...valid, name })),
         ...[0, 6000000, 1.5, '12345', null].map(ms => ({ ...valid, ms })),
-        ...[0, 1577836799, nowSeconds + 301, 1.5, '1792956000'].map(achievedAt => ({ ...valid, achievedAt }))];
+        ...[0, 1577836799, nowSeconds + 14 * 3600 + 301, 1.5, '1792956000'].map(achievedAt => ({ ...valid, achievedAt }))];
     for (const body of cases) assert.equal((await post(body)).status, 400, JSON.stringify(body));
     assert.equal((await post(valid, await token(), { 'Content-Type': 'text/plain' })).status, 400);
     for (const path of ['CCCHH', '%ZZ', 'ccchh?limit=0', 'ccchh?limit=-1', 'ccchh?limit=1.2', 'ccchh?limit=', 'ccchh?limit=9007199254740992', 'ccchh?limit=1&limit=2']) {

@@ -4,7 +4,7 @@ const score = {
         name: { type: 'string', pattern: '^[A-Z0-9._-]{1,3}$' },
         ms: { type: 'integer', minimum: 1, maximum: 5999999 },
         platform: { type: 'string', enum: ['3ds', 'xbox', 'switch', 'gba'] },
-        achievedAt: { type: 'integer', minimum: 1577836800, description: 'Unix seconds; no later than server time + 300 seconds.' },
+        achievedAt: { type: 'integer', minimum: 1577836800, description: 'Unix seconds; no later than server time + 14 hours + 300 seconds (the 3DS clock runs on local time, without a time zone).' },
         submittedAt: { type: 'integer', nullable: true, description: 'Server receive time of the first submission, Unix seconds; null for scores stored before it was recorded. Clients must ignore fields they do not know.' },
     },
 };
