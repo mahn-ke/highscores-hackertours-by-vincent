@@ -464,6 +464,28 @@ test('admin: without OIDC configuration the page is unavailable and shows no dat
     assert.equal((await fetch(`${short.base}/admin/login`, { redirect: 'manual' })).status, 503);
 });
 
+test('admin: every page links the pinned halfmoon stylesheet, and the CSP allows exactly that file', async t => {
+    const href = 'https://cdn.jsdelivr.net/npm/halfmoon@2.0.2/css/halfmoon.min.css';
+    const integrity = 'sha384-Bt0PtZJL5yeBw7U6csMk6IfpylhusPj+U0rgP3I6bC2dxEP8c14sI8ElG/ydLier';
+    const app = await adminApp(t);
+    await seedScores(app.post);
+    const unconfigured = await fixture(t, { oidcClientId: '', oidcClientSecret: '', sessionSecret: '', appBaseUrl: '' });
+    const pages = [
+        await app.page(await app.session(adminUser)), await app.page(await app.session(adminUser), '?view=gleise'),
+        await app.page(), await app.page(await app.session(plainUser)), await fetch(`${unconfigured.base}/admin`),
+    ];
+    for (const response of pages) {
+        const html = await response.text();
+        const nonce = /<style nonce="([^"]+)">/.exec(html)[1];
+        assert.equal([...html.matchAll(/<link [^>]*>/g)].length, 1);
+        assert.match(html, new RegExp(`<link rel="stylesheet" href="${href.replace(/[./]/g, '\\$&')}" integrity="${integrity.replace(/[+/]/g, '\\$&')}" crossorigin="anonymous">`));
+        assert.match(html, new RegExp(`<script nonce="${nonce}">`));
+        assert.equal(response.headers.get('content-security-policy'),
+            `default-src 'none'; img-src data:; style-src 'nonce-${nonce}' ${href}; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
+        assert.equal(response.headers.get('referrer-policy'), 'same-origin');
+    }
+});
+
 test('admin: anonymous users and non-admins see no data and cannot change scores', async t => {
     const app = await adminApp(t);
     await seedScores(app.post);
@@ -509,7 +531,7 @@ test('admin: lists every course of the selected server and event with Berlin tim
     assert.match(html, /<td>1<\/td>\s*<td class="n"><input[^>]*value="ABC"/);
     assert.match(html, /value="0:09.000"/);
     // 19:20 UTC on 2026-10-25, the day summer time ended: CET, UTC+1.
-    assert.match(html, /<td>3ds<\/td><td>2026-10-25 18:20:00<\/td><td>2026-10-25 20:20:00<\/td>/);
+    assert.match(html, /<td><span class="badge text-bg-secondary">3ds<\/span><\/td><td>2026-10-25 18:20:00<\/td><td>2026-10-25 20:20:00<\/td>/);
     assert.doesNotMatch(html, /LIV|LOC|FLO|OLD/);
 
     const live = await (await app.page(cookie, `?server=tickets.hamburg.ccc.de&event=${encodeURIComponent('hackertours/40c3ht')}`)).text();
@@ -713,9 +735,10 @@ test('admin Gleise: tours grouped by day with Gleis badges, boards and series ti
     // The server list includes scopes that only have a Gleis map, and the tab is kept in the selection form.
     assert.match(html, /<option value="shop.example" selected>shop.example<\/option>/);
     assert.match(html, /<input type="hidden" name="view" value="gleise">/);
-    assert.match(html, /<a href="[^"]*view=gleise[^"]*" aria-current="page">Gleise<\/a>/);
+    assert.match(html, /<a href="[^"]*view=gleise[^"]*" class="nav-link active" aria-current="page">Gleise<\/a>/);
+    assert.match(html, /<a href="[^"]*" class="nav-link">Scores<\/a>/);
     assert.deepEqual([...html.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]), ['Sun, 27 Dec 2026', 'Mon, 28 Dec 2026']);
-    const rows = [...html.matchAll(/<tr><td>(\d\d:\d\d)<\/td><td title="Tour id (\d+)">([^<]*)<\/td><td><span class="gleis g(\d)">Gleis \d<\/span><\/td>\s*<td>(\w+)<\/td><td>([^<]+)<\/td>/g)]
+    const rows = [...html.matchAll(/<tr><td>(\d\d:\d\d)<\/td><td title="Tour id (\d+)">([^<]*)<\/td><td><span class="badge [\w-]+ gleis g(\d)">Gleis \d<\/span><\/td>\s*<td><span class="badge text-bg-secondary">(\w+)<\/span><\/td><td>([^<]+)<\/td>/g)]
         .map(match => match.slice(1));
     // Start times are the wall-clock seconds as given (not converted); assigned is Europe/Berlin (CET on 2026-10-25).
     assert.deepEqual(rows, [
@@ -726,11 +749,11 @@ test('admin Gleise: tours grouped by day with Gleis badges, boards and series ti
     ]);
     // A departure board per day with one column per Gleis.
     const firstDay = html.slice(html.indexOf('<h3>Sun'), html.indexOf('<h3>Mon'));
-    const boards = [...firstDay.matchAll(/<section><h4><span class="gleis g(\d)">[^<]*<\/span><\/h4><ol>(.*?)<\/ol><\/section>/g)]
-        .map(match => [match[1], [...match[2].matchAll(/<li title="Tour id \d+"><time>([^<]+)<\/time>([^<]+)<\/li>/g)].map(li => `${li[1]} ${li[2]}`)]);
+    const boards = [...firstDay.matchAll(/<section class="card"><div class="card-header"><h4><span class="badge ([\w-]+) gleis g(\d)">[^<]*<\/span><\/h4><\/div><ol class="list-group list-group-flush">(.*?)<\/ol><\/section>/g)]
+        .map(match => [match[2], match[1], [...match[3].matchAll(/<li class="list-group-item" title="Tour id \d+"><time>([^<]+)<\/time>([^<]+)<\/li>/g)].map(li => `${li[1]} ${li[2]}`)]);
     assert.deepEqual(boards, [
-        ['1', ['12:00 #7999', '16:30 Alsterdampfer St. Georg (Deutsch)']],
-        ['2', ['16:30 Women’s work in the harbor &#38; &#60;at&#62; sea (English)']],
+        ['1', 'text-bg-primary', ['12:00 #7999', '16:30 Alsterdampfer St. Georg (Deutsch)']],
+        ['2', 'text-bg-warning', ['16:30 Women’s work in the harbor &#38; &#60;at&#62; sea (English)']],
     ]);
     assert.match(html, /event series listing/);
     assert.match(html, /gets a new Gleis at the next console report \(PUT\)/);
@@ -758,7 +781,7 @@ test('admin Gleise: titles of a single event and fallbacks to ids when the looku
         const fallback = await gleisPage(app, cookie, scope);
         assert.match(fallback, /Tour titles unavailable \(([^)]*)\); showing tour ids only\./, event);
         assert.match(fallback, reason, event);
-        assert.match(fallback, /<td title="Tour id 7001">#7001<\/td><td><span class="gleis g1">Gleis 1<\/span>/, event);
+        assert.match(fallback, /<td title="Tour id 7001">#7001<\/td><td><span class="badge text-bg-primary gleis g1">Gleis 1<\/span>/, event);
     }
     // Legacy maps name no shop.
     await app.putTracks(undefined, [{ id: 5, startsAt: wallClock(1, 9) }]);

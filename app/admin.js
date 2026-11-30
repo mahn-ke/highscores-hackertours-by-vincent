@@ -20,6 +20,14 @@ const same = (a, b) => typeof a === 'string' && typeof b === 'string' &&
     timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
+// The pages use halfmoon's stylesheet (Bootstrap 5 class names) from jsDelivr, pinned by version and Subresource Integrity;
+// the CSP allows exactly this file. A nonce'd script follows the system's light or dark mode.
+export const halfmoon = {
+    href: 'https://cdn.jsdelivr.net/npm/halfmoon@2.0.2/css/halfmoon.min.css',
+    integrity: 'sha384-Bt0PtZJL5yeBw7U6csMk6IfpylhusPj+U0rgP3I6bC2dxEP8c14sI8ElG/ydLier',
+};
+const themeScript = `const m=matchMedia('(prefers-color-scheme: dark)'),t=()=>document.documentElement.dataset.bsTheme=m.matches?'dark':'light';t();m.addEventListener('change',t);`;
+
 // A scope is <server>/<organizer>/<event>; the legacy scope '' is its own server with one unnamed event.
 export const splitScope = scope => {
     if (!scope) return { server: '', event: '' };
@@ -245,32 +253,37 @@ export function createAdmin({
     const cookie = (name, value, maxAge) =>
         `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
 
-    const page = (res, status, title, body, { nonce = random(), headers = {} } = {}) => {
+    // The page header: the app's name, and the signed-in user with a logout button.
+    const page = (res, status, title, body, { nonce = random(), headers = {}, session } = {}) => {
         res.writeHead(status, {
             'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
-            'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+            // img-src data: is for the select arrows that halfmoon draws as SVG data URLs.
+            'Content-Security-Policy': `default-src 'none'; img-src data:; style-src 'nonce-${nonce}' ${halfmoon.href}; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
             ...headers,
         });
-        res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escape(title)} · Hackertours highscores</title><style nonce="${nonce}">
-body{font:15px/1.4 system-ui,sans-serif;margin:0 auto;padding:16px;max-width:1100px;color:#111;background:#fff}
-@media (prefers-color-scheme:dark){body{color:#eee;background:#111}input,select,button{color:#eee;background:#222;border-color:#555}}
-header{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-table{border-collapse:collapse;width:100%;margin-bottom:24px}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #8884;white-space:nowrap}
-td input{width:6em}td.n input{width:3.5em}.wrap{overflow-x:auto}form{display:inline}.notice{padding:8px;border:1px solid #8888}
-button,input,select{font:inherit;padding:2px 6px}
-nav.tabs{margin:12px 0;display:flex;gap:16px}nav.tabs a[aria-current]{font-weight:700;text-decoration:none}
-.gleis{display:inline-block;min-width:4.5em;padding:2px 8px;border-radius:4px;font-weight:700;color:#fff;background:#0b5394;text-align:center}
-.gleis.g2{background:#a0410d}.gleis.gx{background:#555}.warn{font-size:13px;color:#a0410d}
-.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:12px}
-.board section{border:1px solid #8888;border-radius:6px;padding:8px}.board h4{margin:0 0 6px}
-.board ol{list-style:none;margin:0;padding:0}.board li{padding:2px 0;border-bottom:1px solid #8883}.board time{font-weight:700;margin-right:8px}
-</style></head><body>${body}</body></html>`);
+        const user = session ? `<div class="d-flex align-items-center gap-2"><span class="navbar-text">${escape(session.name)}</span>${logoutForm(session)}</div>` : '';
+        res.end(`<!doctype html><html lang="en" data-bs-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escape(title)} · Hackertours highscores</title>
+<script nonce="${nonce}">${themeScript}</script>
+<link rel="stylesheet" href="${halfmoon.href}" integrity="${halfmoon.integrity}" crossorigin="anonymous">
+<style nonce="${nonce}">
+main h2{font-size:1.25rem;margin:1.5rem 0 .75rem}main h3{font-size:1.1rem;margin:1.25rem 0 .75rem}
+td input.form-control{width:6.5em}td.n input.form-control{width:4em}td form{display:inline}
+.table td,.table th{white-space:nowrap}
+.gleis{min-width:4.5em}.narrow{max-width:420px;margin-top:10vh}
+.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:12px;margin-bottom:16px}
+.board h4{font-size:1rem;margin:0}.board time{font-weight:700;margin-right:8px;font-variant-numeric:tabular-nums}
+</style></head><body><nav class="navbar bg-body-tertiary border-bottom mb-3"><div class="container-xl flex-wrap gap-2">
+<span class="navbar-brand">Hackertours highscores</span>${user}</div></nav>
+<main class="container-xl pb-4">${body}</main></body></html>`);
     };
+    const back = href => `<p><a class="btn btn-secondary" href="${href}">Back</a></p>`;
+    const problem = (res, status, title, message, href = '/admin', options) =>
+        page(res, status, title, `<div class="alert alert-danger" role="alert">${message}</div>${back(href)}`, options);
     const loginPage = (res, status, message = '') => page(res, status, 'Log in',
-        `<h1>Hackertours highscores</h1>${message ? `<p class="notice">${escape(message)}</p>` : ''}<p><a href="/admin/login"><button type="button">Log in</button></a></p>`);
-    const logoutForm = session => `<form method="post" action="/admin/logout"><input type="hidden" name="csrf" value="${escape(session.csrf)}"><button>Log out</button></form>`;
+        `<div class="card mx-auto narrow"><div class="card-body"><h1 class="h4 card-title">Log in</h1>${message ? `<div class="alert alert-warning" role="alert">${escape(message)}</div>` : '<p>Administrators only.</p>'}<a class="btn btn-primary" href="/admin/login">Log in</a></div></div>`);
+    const logoutForm = session => `<form method="post" action="/admin/logout"><input type="hidden" name="csrf" value="${escape(session.csrf)}"><button class="btn btn-sm btn-outline-secondary">Log out</button></form>`;
     const redirect = (res, location, headers = {}) => {
         res.writeHead(303, { Location: location, 'Cache-Control': 'no-store', ...headers });
         res.end();
@@ -320,44 +333,47 @@ nav.tabs{margin:12px 0;display:flex;gap:16px}nav.tabs a[aria-current]{font-weigh
             if (!courses.has(row.course)) courses.set(row.course, []);
             courses.get(row.course).push(row);
         }
-        if (!courses.size) return '<p>No scores for this event.</p>';
+        if (!courses.size) return '<div class="alert alert-secondary">No scores for this event.</div>';
         let tables = '';
         for (const [course, rows] of courses) {
-            tables += `<h2>${escape(course)}</h2><div class="wrap"><table><thead><tr><th>Rank</th><th>Name</th><th>Time</th><th>Platform</th>
+            tables += `<h2>${escape(course)}</h2><div class="table-responsive mb-4"><table class="table table-striped table-hover align-middle"><thead><tr><th>Rank</th><th>Name</th><th>Time</th><th>Platform</th>
 <th>Achieved (console)</th><th>Submitted (server)</th><th></th></tr></thead><tbody>`;
             rows.forEach((row, index) => {
                 const form = `e-${escape(row.id)}`;
                 tables += `<tr><td>${index + 1}</td>
-<td class="n"><input form="${form}" name="name" value="${escape(row.name)}" required maxlength="3" pattern="[A-Za-z0-9._\\-]{1,3}" aria-label="Name"></td>
-<td><input form="${form}" name="time" value="${escape(formatTime(row.ms))}" required pattern="[0-9]{1,2}:[0-5][0-9]\\.[0-9]{3}|[0-9]{1,7}" aria-label="Time"></td>
-<td>${escape(row.platform)}</td><td>${escape(formatBerlin(row.achievedAt))}</td><td>${escape(formatBerlin(row.submittedAt))}</td>
-<td><form id="${form}" method="post" action="/admin/scores"><input type="hidden" name="csrf" value="${escape(session.csrf)}"><input type="hidden" name="id" value="${escape(row.id)}"><input type="hidden" name="action" value="update"><button>Save</button></form>
-<form method="post" action="/admin/scores" data-confirm><input type="hidden" name="csrf" value="${escape(session.csrf)}"><input type="hidden" name="id" value="${escape(row.id)}"><input type="hidden" name="action" value="delete"><button>Delete</button></form></td></tr>`;
+<td class="n"><input form="${form}" class="form-control form-control-sm" name="name" value="${escape(row.name)}" required maxlength="3" pattern="[A-Za-z0-9._\\-]{1,3}" aria-label="Name"></td>
+<td><input form="${form}" class="form-control form-control-sm" name="time" value="${escape(formatTime(row.ms))}" required pattern="[0-9]{1,2}:[0-5][0-9]\\.[0-9]{3}|[0-9]{1,7}" aria-label="Time"></td>
+<td>${platformBadge(row.platform)}</td><td>${escape(formatBerlin(row.achievedAt))}</td><td>${escape(formatBerlin(row.submittedAt))}</td>
+<td><form id="${form}" method="post" action="/admin/scores"><input type="hidden" name="csrf" value="${escape(session.csrf)}"><input type="hidden" name="id" value="${escape(row.id)}"><input type="hidden" name="action" value="update"><button class="btn btn-sm btn-primary">Save</button></form>
+<form method="post" action="/admin/scores" data-confirm><input type="hidden" name="csrf" value="${escape(session.csrf)}"><input type="hidden" name="id" value="${escape(row.id)}"><input type="hidden" name="action" value="delete"><button class="btn btn-sm btn-outline-danger">Delete</button></form></td></tr>`;
             });
             tables += '</tbody></table></div>';
         }
         return tables;
     };
-    const badge = gleis => `<span class="gleis ${gleis === 1 || gleis === 2 ? `g${gleis}` : 'gx'}">Gleis ${escape(gleis)}</span>`;
+    // Gleis 1 is blue, Gleis 2 amber, any other grey.
+    const gleisColors = { 1: 'text-bg-primary', 2: 'text-bg-warning' };
+    const badge = gleis => `<span class="badge ${gleisColors[gleis] ?? 'text-bg-secondary'} gleis ${gleis === 1 || gleis === 2 ? `g${gleis}` : 'gx'}">Gleis ${escape(gleis)}</span>`;
+    const platformBadge = platform => `<span class="badge text-bg-secondary">${escape(platform)}</span>`;
     const regleisWarning = 'A deleted tour gets a new Gleis at the next console report (PUT), which may differ from the one on the boards.';
     // The Gleis overview: per Gleis map (tracks event) and day, a departure board per Gleis and a table of every tour.
     const gleisTables = async (scope, session) => {
         const rows = tracksOf.all(scope);
-        if (!rows.length) return '<p>No Gleis map for this event yet.</p>';
+        if (!rows.length) return '<div class="alert alert-secondary">No Gleis map for this event yet.</div>';
         const lookup = await titlesOf(scope);
         const title = id => lookup.titles.get(id);
-        const note = lookup.error ? `<p class="notice">Tour titles unavailable (${escape(lookup.error)}); showing tour ids only.</p>` :
-            `<p>Titles from the shop's public ${titleNames[lookup.kind]} listing (cached for 10 minutes).</p>`;
+        const note = lookup.error ? `<div class="alert alert-warning" role="status">Tour titles unavailable (${escape(lookup.error)}); showing tour ids only.</div>` :
+            `<p class="text-body-secondary">Titles from the shop's public ${titleNames[lookup.kind]} listing (cached for 10 minutes).</p>`;
         const maps = new Map();
         for (const row of rows) {
             if (!maps.has(row.event)) maps.set(row.event, []);
             maps.get(row.event).push(row);
         }
-        const form = (fields, label, confirmText) => `<form method="post" action="/admin/tracks" data-confirm="${escape(confirmText)}">${hidden('csrf', session.csrf)}${hidden('scope', scope)}${Object.entries(fields).map(([name, value]) => hidden(name, value)).join('')}<button>${label}</button></form>`;
-        let html = `<p>Start times are the shop's local times as the consoles report them; assigned is Europe/Berlin.</p>${note}`;
+        const form = (fields, label, confirmText) => `<form method="post" action="/admin/tracks" data-confirm="${escape(confirmText)}">${hidden('csrf', session.csrf)}${hidden('scope', scope)}${Object.entries(fields).map(([name, value]) => hidden(name, value)).join('')}<button class="btn btn-sm btn-outline-danger">${label}</button></form>`;
+        let html = `<p class="text-body-secondary">Start times are the shop's local times as the consoles report them; assigned is Europe/Berlin.</p>${note}`;
         for (const [event, tours] of maps) {
             html += `<h2>Gleis map <code>${escape(event)}</code> (${tours.length} tours)</h2>
-<p>${form({ event, action: 'delete-map' }, 'Delete the whole Gleis map', `Delete every Gleis assignment of ${event}? ${regleisWarning}`)} <span class="warn">${escape(regleisWarning)}</span></p>`;
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">${form({ event, action: 'delete-map' }, 'Delete the whole Gleis map', `Delete every Gleis assignment of ${event}? ${regleisWarning}`)} <span class="small text-warning-emphasis">${escape(regleisWarning)}</span></div>`;
             const days = new Map();
             for (const tour of tours) {
                 const day = wallClockDay(tour.startsAt);
@@ -366,12 +382,12 @@ nav.tabs{margin:12px 0;display:flex;gap:16px}nav.tabs a[aria-current]{font-weigh
             }
             for (const [day, list] of days) {
                 const used = [...new Set([1, 2, ...list.map(tour => tour.gleis)])].sort((a, b) => a - b);
-                html += `<h3>${escape(day)}</h3><div class="board">${used.map(gleis => `<section><h4>${badge(gleis)}</h4><ol>${list.filter(tour => tour.gleis === gleis)
-                    .map(tour => `<li title="Tour id ${escape(tour.itemId)}"><time>${wallClockTime(tour.startsAt)}</time>${escape(title(tour.itemId) ?? `#${tour.itemId}`)}</li>`).join('') || '<li>–</li>'}</ol></section>`).join('')}</div>
-<div class="wrap"><table><thead><tr><th>Start</th><th>Tour</th><th>Gleis</th><th>Reported by</th><th>Assigned (Berlin)</th><th></th></tr></thead><tbody>`;
+                html += `<h3>${escape(day)}</h3><div class="board">${used.map(gleis => `<section class="card"><div class="card-header"><h4>${badge(gleis)}</h4></div><ol class="list-group list-group-flush">${list.filter(tour => tour.gleis === gleis)
+                    .map(tour => `<li class="list-group-item" title="Tour id ${escape(tour.itemId)}"><time>${wallClockTime(tour.startsAt)}</time>${escape(title(tour.itemId) ?? `#${tour.itemId}`)}</li>`).join('') || '<li class="list-group-item text-body-secondary">–</li>'}</ol></section>`).join('')}</div>
+<div class="table-responsive mb-4"><table class="table table-striped table-hover align-middle"><thead><tr><th>Start</th><th>Tour</th><th>Gleis</th><th>Reported by</th><th>Assigned (Berlin)</th><th></th></tr></thead><tbody>`;
                 for (const tour of list) {
                     html += `<tr><td>${wallClockTime(tour.startsAt)}</td><td title="Tour id ${escape(tour.itemId)}">${escape(title(tour.itemId) ?? `#${tour.itemId}`)}</td><td>${badge(tour.gleis)}</td>
-<td>${escape(tour.platform)}</td><td>${escape(formatBerlin(tour.assignedAt))}</td><td>${form({ event, id: tour.itemId, action: 'delete' }, 'Delete', `Delete the Gleis of tour ${tour.itemId}? ${regleisWarning}`)}</td></tr>`;
+<td>${platformBadge(tour.platform)}</td><td>${escape(formatBerlin(tour.assignedAt))}</td><td>${form({ event, id: tour.itemId, action: 'delete' }, 'Delete', `Delete the Gleis of tour ${tour.itemId}? ${regleisWarning}`)}</td></tr>`;
                 }
                 html += '</tbody></table></div>';
             }
@@ -399,21 +415,20 @@ nav.tabs{margin:12px 0;display:flex;gap:16px}nav.tabs a[aria-current]{font-weigh
             'tour-deleted': 'Gleis assignment deleted.', 'map-deleted': 'Gleis map deleted.',
         }[url.searchParams.get('done')];
         let content;
-        if (scope === undefined) content = '<p>No scores or Gleis maps yet.</p>';
+        if (scope === undefined) content = '<div class="alert alert-secondary">No scores or Gleis maps yet.</div>';
         else content = view === 'gleise' ? await gleisTables(scope, session) : scoreTables(scope, session);
-        const tab = (name, label) => `<a href="${escape(location(scope ?? '', '', name))}"${view === name ? ' aria-current="page"' : ''}>${label}</a>`;
-        page(res, 200, view === 'gleise' ? 'Gleise' : 'Scores', `<header><h1>Hackertours highscores</h1><span>${escape(session.name)} ${logoutForm(session)}</span></header>
-${done ? `<p class="notice">${done}</p>` : ''}
-<form method="get" action="/admin"><label>Server <select name="server" data-autosubmit>${[...servers.keys()].map(value => option(value, value || legacyLabel, value === server)).join('')}</select></label>
-<label>Event <select name="event" data-autosubmit>${events.map(value => option(value, value || '–', value === event)).join('')}</select></label>
-${view === 'gleise' ? hidden('view', view) : ''}<button>Show</button></form>
-<nav class="tabs">${tab('scores', 'Scores')}${tab('gleise', 'Gleise')}</nav>
-${view === 'gleise' ? '' : '<p>Times in Europe/Berlin. Achieved is the console\'s clock; submitted is when the server received the score.</p>'}
+        const tab = (name, label) => `<li class="nav-item"><a href="${escape(location(scope ?? '', '', name))}" class="nav-link${view === name ? ' active" aria-current="page' : ''}">${label}</a></li>`;
+        page(res, 200, view === 'gleise' ? 'Gleise' : 'Scores', `${done ? `<div class="alert alert-success" role="status">${done}</div>` : ''}
+<form method="get" action="/admin" class="row g-2 align-items-end mb-3"><div class="col-12 col-sm-auto"><label class="form-label mb-1" for="server">Server</label><select name="server" id="server" class="form-select" data-autosubmit>${[...servers.keys()].map(value => option(value, value || legacyLabel, value === server)).join('')}</select></div>
+<div class="col-12 col-sm-auto"><label class="form-label mb-1" for="event">Event</label><select name="event" id="event" class="form-select" data-autosubmit>${events.map(value => option(value, value || '–', value === event)).join('')}</select></div>
+<div class="col-auto">${view === 'gleise' ? hidden('view', view) : ''}<button class="btn btn-secondary">Show</button></div></form>
+<nav><ul class="nav nav-tabs mb-3">${tab('scores', 'Scores')}${tab('gleise', 'Gleise')}</ul></nav>
+${view === 'gleise' ? '' : '<p class="text-body-secondary">Times in Europe/Berlin. Achieved is the console\'s clock; submitted is when the server received the score.</p>'}
 ${content}
 <script nonce="${nonce}">
 for (const s of document.querySelectorAll('select[data-autosubmit]')) s.addEventListener('change', () => s.form.requestSubmit());
 for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListener('submit', e => { if (!confirm(f.dataset.confirm || 'Delete this score?')) e.preventDefault(); });
-</script>`, { nonce });
+</script>`, { nonce, session });
     };
 
     const callback = async (req, res, url) => {
@@ -458,9 +473,9 @@ for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListe
 
     const changeTracks = async (req, res, session) => {
         const form = await readForm(req);
-        if (!form) return page(res, 400, 'Bad request', '<p>Invalid form.</p><p><a href="/admin">Back</a></p>');
+        if (!form) return problem(res, 400, 'Bad request', 'Invalid form.');
         if (!sameOrigin(req) || !same(form.get('csrf'), session.csrf)) {
-            return page(res, 403, 'Forbidden', '<p>The form expired or came from another site. Reload the page and try again.</p><p><a href="/admin">Back</a></p>');
+            return problem(res, 403, 'Forbidden', 'The form expired or came from another site. Reload the page and try again.');
         }
         const scope = form.get('scope') ?? '';
         const event = form.get('event') || '';
@@ -468,22 +483,22 @@ for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListe
         const action = form.get('action');
         if ((scope !== '' && !validScope(scope)) || !eventPattern.test(event) ||
             !(action === 'delete-map' || (action === 'delete' && /^[0-9]{1,15}$/.test(id)))) {
-            return page(res, 400, 'Bad request', '<p>Invalid Gleis change.</p><p><a href="/admin">Back</a></p>');
+            return problem(res, 400, 'Bad request', 'Invalid Gleis change.');
         }
         const { changes } = action === 'delete' ? removeTrack.run(scope, event, Number(id)) : removeMap.run(scope, event);
-        if (!changes) return page(res, 404, 'Not found', `<p>That Gleis assignment no longer exists.</p><p><a href="${escape(location(scope, '', 'gleise'))}">Back</a></p>`);
+        if (!changes) return problem(res, 404, 'Not found', 'That Gleis assignment no longer exists.', escape(location(scope, '', 'gleise')));
         redirect(res, location(scope, action === 'delete' ? 'tour-deleted' : 'map-deleted', 'gleise'));
     };
 
     const changeScore = async (req, res, session) => {
         const form = await readForm(req);
-        if (!form) return page(res, 400, 'Bad request', '<p>Invalid form.</p><p><a href="/admin">Back</a></p>');
+        if (!form) return problem(res, 400, 'Bad request', 'Invalid form.');
         if (!sameOrigin(req) || !same(form.get('csrf'), session.csrf)) {
-            return page(res, 403, 'Forbidden', '<p>The form expired or came from another site. Reload the page and try again.</p><p><a href="/admin">Back</a></p>');
+            return problem(res, 403, 'Forbidden', 'The form expired or came from another site. Reload the page and try again.');
         }
         const id = form.get('id') || '';
         const stored = scopeOf.get(id);
-        if (!stored) return page(res, 404, 'Not found', '<p>That score no longer exists.</p><p><a href="/admin">Back</a></p>');
+        if (!stored) return problem(res, 404, 'Not found', 'That score no longer exists.');
         if (form.get('action') === 'delete') {
             remove.run(id);
             return redirect(res, location(stored.scope, 'deleted'));
@@ -491,14 +506,14 @@ for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListe
         const name = (form.get('name') || '').trim().toUpperCase();
         const ms = parseTime(form.get('time'));
         if (form.get('action') !== 'update' || !namePattern.test(name) || ms === undefined) {
-            return page(res, 400, 'Bad request', `<p>Names are 1–3 of A–Z, 0–9, ".", "_" and "-"; times are m:ss.mmm between 0:00.001 and 99:59.999.</p><p><a href="${escape(location(stored.scope))}">Back</a></p>`);
+            return problem(res, 400, 'Bad request', 'Names are 1–3 of A–Z, 0–9, ".", "_" and "-"; times are m:ss.mmm between 0:00.001 and 99:59.999.', escape(location(stored.scope)));
         }
         update.run(name, ms, id);
         redirect(res, location(stored.scope, 'updated'));
     };
 
     return async (req, res, url) => {
-        if (!configured) return page(res, 503, 'Unavailable', '<p>The admin login is not configured.</p>');
+        if (!configured) return page(res, 503, 'Unavailable', '<div class="alert alert-warning" role="alert">The admin login is not configured.</div>');
         const path = url.pathname;
         if (req.method === 'GET' && path === '/admin/login') {
             let oidc;
@@ -522,22 +537,22 @@ for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListe
         if (req.method === 'POST' && path === '/admin/logout') {
             const form = await readForm(req);
             if (session && (!form || !sameOrigin(req) || !same(form.get('csrf'), session.csrf))) {
-                return page(res, 403, 'Forbidden', '<p>The form expired or came from another site.</p><p><a href="/admin">Back</a></p>');
+                return problem(res, 403, 'Forbidden', 'The form expired or came from another site.');
             }
             return redirect(res, '/admin', { 'Set-Cookie': cookie(sessionCookie, '', 0) });
         }
         if (req.method === 'GET' && path === '/admin') {
             if (!session) return loginPage(res, 200);
             if (!session.admin) {
-                return page(res, 403, 'Not authorised', `<h1>Not authorised</h1><p>${escape(session.name)} may not manage highscores.</p>${logoutForm(session)}`);
+                return page(res, 403, 'Not authorised', `<div class="card mx-auto narrow"><div class="card-body"><h1 class="h4 card-title">Not authorised</h1><div class="alert alert-danger" role="alert">${escape(session.name)} may not manage highscores.</div>${logoutForm(session)}</div></div>`);
             }
             return await dashboard(res, url, session);
         }
         if (req.method === 'POST' && (path === '/admin/scores' || path === '/admin/tracks')) {
             if (!session) return loginPage(res, 401, 'Please log in.');
-            if (!session.admin) return page(res, 403, 'Not authorised', '<h1>Not authorised</h1>');
+            if (!session.admin) return problem(res, 403, 'Not authorised', 'Not authorised.');
             return path === '/admin/scores' ? changeScore(req, res, session) : changeTracks(req, res, session);
         }
-        page(res, 404, 'Not found', '<p>Not found.</p><p><a href="/admin">Back</a></p>');
+        problem(res, 404, 'Not found', 'Not found.');
     };
 }

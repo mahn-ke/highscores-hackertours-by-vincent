@@ -107,6 +107,10 @@ Admins are users whose access token lists the role `ADMIN_ROLE` under `resource_
 default `realm-management` / `manage-users`, as in reports.by.vincent.mahn.ke. Anonymous visitors only get a login
 button, other logged-in users "Not authorised"; neither sees any data.
 
+The page is server-rendered HTML styled with [halfmoon](https://www.gethalfmoon.com) 2.0.2 from jsDelivr (pinned with Subresource
+Integrity); a nonce'd script follows the system's light or dark mode. Its `Content-Security-Policy` is `default-src 'none'` and allows
+exactly that stylesheet, `data:` images (halfmoon's select arrows) and the nonce'd inline style and script.
+
 | Path | Purpose |
 | --- | --- |
 | GET `/admin` | Login button, "not authorised", or the boards (`?view=gleise`: the Gleis overview) |
