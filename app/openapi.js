@@ -1,10 +1,11 @@
 const score = {
-    type: 'object', additionalProperties: false, required: ['name', 'ms', 'platform', 'achievedAt'],
+    type: 'object', additionalProperties: false, required: ['name', 'ms', 'platform', 'achievedAt', 'submittedAt'],
     properties: {
         name: { type: 'string', pattern: '^[A-Z0-9._-]{1,3}$' },
         ms: { type: 'integer', minimum: 1, maximum: 5999999 },
         platform: { type: 'string', enum: ['3ds', 'xbox', 'switch', 'gba'] },
         achievedAt: { type: 'integer', minimum: 1577836800, description: 'Unix seconds; no later than server time + 300 seconds.' },
+        submittedAt: { type: 'integer', nullable: true, description: 'Server receive time of the first submission, Unix seconds; null for scores stored before it was recorded. Clients must ignore fields they do not know.' },
     },
 };
 const scope = {
@@ -44,9 +45,9 @@ const response = (description, schema) => ({ description, content: json(schema) 
 const error = { type: 'object', required: ['error'], properties: { error: { type: 'string' } } };
 const storedScore = {
     type: 'object', additionalProperties: false,
-    required: ['id', 'scope', 'course', 'name', 'ms', 'platform', 'achievedAt'],
+    required: ['id', 'scope', 'course', 'name', 'ms', 'platform', 'achievedAt', 'submittedAt'],
     properties: {
-        ...submission.properties, id: { type: 'string', pattern: '^[a-f0-9]{32}$' }, platform: score.properties.platform,
+        ...submission.properties, id: { type: 'string', pattern: '^[a-f0-9]{32}$' }, platform: score.properties.platform, submittedAt: score.properties.submittedAt,
         scope: { type: 'string', maxLength: 200, description: 'The scope the score was first submitted with; empty for the legacy scope.' },
     },
 };

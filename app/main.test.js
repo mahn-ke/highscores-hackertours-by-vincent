@@ -53,7 +53,8 @@ test('public endpoints, ranking, platform attribution and idempotency', async t 
     assert.equal((await post({ ...valid, id: 'd'.repeat(32), course: 'another' })).status, 201);
     const scores = await (await fetch(`${base}/api/scores/ccchh`)).json();
     assert.deepEqual(scores.map(s => [s.ms, s.platform]), [[1000, '3ds'], [12345, 'xbox'], [12345, '3ds'], [20000, 'switch'], [30000, 'gba']]);
-    assert.deepEqual(Object.keys(scores[0]).sort(), ['achievedAt', 'ms', 'name', 'platform']);
+    assert.deepEqual(Object.keys(scores[0]).sort(), ['achievedAt', 'ms', 'name', 'platform', 'submittedAt']);
+    assert.equal(scores[0].submittedAt, nowSeconds);
     assert.equal((await (await fetch(`${base}/api/scores/ccchh?limit=1`)).json()).length, 1);
     assert.deepEqual(await (await fetch(`${base}/api/courses`)).json(), [{ course: 'another', count: 1, bestMs: 12345 }, { course: 'ccchh', count: 5, bestMs: 1000 }]);
 });
@@ -281,12 +282,12 @@ test('migrates a database of the unscoped version in place', async t => {
     old.prepare('INSERT INTO tracks VALUES (?, ?, ?, ?, ?, ?)').run('40c3ht', 5, nowSeconds, 2, '3ds', nowSeconds - 60);
     old.close();
     const { base, post } = await fixture(t, { databasePath });
-    assert.deepEqual(await (await fetch(`${base}/api/scores/ccchh`)).json(), [{ name: 'OLD', ms: 4242, platform: 'xbox', achievedAt: nowSeconds - 86400 }]);
+    assert.deepEqual(await (await fetch(`${base}/api/scores/ccchh`)).json(), [{ name: 'OLD', ms: 4242, platform: 'xbox', achievedAt: nowSeconds - 86400, submittedAt: null }]);
     assert.deepEqual(await (await fetch(`${base}/api/scores/ccchh?scope=${shop}`)).json(), []);
     assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht`)).json(), { event: '40c3ht', tracks: [{ id: 5, startsAt: nowSeconds, gleis: 2 }] });
     const resubmitted = await post({ id: '9'.repeat(32), course: 'ccchh', name: 'OLD', ms: 4242, achievedAt: nowSeconds - 86400 });
     assert.equal(resubmitted.status, 200);
-    assert.equal((await resubmitted.json()).scope, '');
+    assert.deepEqual(await resubmitted.json(), { id: '9'.repeat(32), scope: '', course: 'ccchh', name: 'OLD', ms: 4242, platform: 'xbox', achievedAt: nowSeconds - 86400, submittedAt: null });
     const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${await token()}` };
     const scoped = await fetch(`${base}/api/tracks/40c3ht?scope=${shop}`, { method: 'PUT', headers, body: JSON.stringify({ tours: [{ id: 5, startsAt: nowSeconds }] }) });
     assert.deepEqual((await scoped.json()).tracks, [{ id: 5, startsAt: nowSeconds, gleis: 1 }]);
@@ -294,4 +295,23 @@ test('migrates a database of the unscoped version in place', async t => {
     t.after(() => check.close());
     assert.deepEqual(check.prepare("SELECT name FROM pragma_index_info('sqlite_autoindex_tracks_1')").all().map(row => row.name), ['scope', 'event', 'itemId']);
     assert.deepEqual(check.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'scores_%'").all().map(row => row.name), ['scores_scope_ranking']);
+});
+
+test('submittedAt is the server receive time and survives idempotent retries', async t => {
+    let clock = nowSeconds * 1000;
+    const { base, post } = await fixture(t, { now: () => clock });
+    const achievedAt = nowSeconds - 3600; // the console's clock: an hour earlier, e.g. a delayed upload
+    const created = await post({ ...valid, achievedAt });
+    assert.equal(created.status, 201);
+    const row = await created.json();
+    assert.equal(row.submittedAt, nowSeconds);
+    assert.equal(row.achievedAt, achievedAt);
+    clock += 125000;
+    const retry = await post({ ...valid, achievedAt });
+    assert.equal(retry.status, 200);
+    assert.deepEqual(await retry.json(), row);
+    assert.equal((await post({ ...valid, id: 'e'.repeat(32), ms: 1, scope: shop })).status, 201);
+    assert.deepEqual((await (await fetch(`${base}/api/scores/ccchh`)).json()).map(score => score.submittedAt), [nowSeconds]);
+    assert.deepEqual((await (await fetch(`${base}/api/scores/ccchh?scope=${shop}`)).json()).map(score => score.submittedAt), [nowSeconds + 125]);
+    assert.equal((await post({ ...valid, id: 'f'.repeat(32), submittedAt: nowSeconds })).status, 400, 'clients cannot set it');
 });

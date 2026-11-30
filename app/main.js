@@ -43,9 +43,9 @@ export function createApp({
     if (consoleGba) clients.set(consoleGba, 'gba');
     const db = new DatabaseSync(databasePath);
     migrate(db);
-    const insert = db.prepare('INSERT INTO scores (id, scope, course, name, ms, platform, achievedAt) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    const byId = db.prepare('SELECT id, scope, course, name, ms, platform, achievedAt FROM scores WHERE id = ?');
-    const ranking = db.prepare('SELECT name, ms, platform, achievedAt FROM scores WHERE scope = ? AND course = ? ORDER BY ms, achievedAt, id LIMIT ?');
+    const insert = db.prepare('INSERT INTO scores (id, scope, course, name, ms, platform, achievedAt, submittedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    const byId = db.prepare('SELECT id, scope, course, name, ms, platform, achievedAt, submittedAt FROM scores WHERE id = ?');
+    const ranking = db.prepare('SELECT name, ms, platform, achievedAt, submittedAt FROM scores WHERE scope = ? AND course = ? ORDER BY ms, achievedAt, id LIMIT ?');
     const courses = db.prepare('SELECT course, COUNT(*) AS count, MIN(ms) AS bestMs FROM scores WHERE scope = ? GROUP BY course ORDER BY course');
     const buckets = new Map();
     const send = (res, status, value, headers = {}) => {
@@ -212,7 +212,8 @@ export function createApp({
             const id = body.id.replaceAll('-', '').toLowerCase();
             const existing = byId.get(id);
             if (existing) return send(res, 200, existing);
-            insert.run(id, body.scope ?? '', body.course, body.name, body.ms, platform, body.achievedAt);
+            // submittedAt is the server's receive time; a retry returns the stored row above and never changes it.
+            insert.run(id, body.scope ?? '', body.course, body.name, body.ms, platform, body.achievedAt, Math.floor(now() / 1000));
             return send(res, 201, byId.get(id));
         } catch (error) {
             console.error(error.message);
@@ -227,7 +228,7 @@ export function createApp({
 }
 
 // Brings a database of any earlier version to the current schema in place. Rows written before scopes existed belong to
-// the legacy scope ''.
+// the legacy scope ''; scores stored before submittedAt existed keep it NULL.
 function migrate(db) {
     db.exec('PRAGMA journal_mode = WAL');
     const columns = table => db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name);
@@ -239,9 +240,12 @@ function migrate(db) {
     try {
         db.exec(`CREATE TABLE IF NOT EXISTS scores (
             id TEXT PRIMARY KEY, course TEXT NOT NULL, name TEXT NOT NULL,
-            ms INTEGER NOT NULL, platform TEXT NOT NULL, achievedAt INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT ''
+            ms INTEGER NOT NULL, platform TEXT NOT NULL, achievedAt INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT '',
+            submittedAt INTEGER
         )`);
         if (!columns('scores').includes('scope')) db.exec("ALTER TABLE scores ADD COLUMN scope TEXT NOT NULL DEFAULT ''");
+        // Server receive time in Unix seconds; NULL for scores stored before it was recorded.
+        if (!columns('scores').includes('submittedAt')) db.exec('ALTER TABLE scores ADD COLUMN submittedAt INTEGER');
         db.exec(`DROP INDEX IF EXISTS scores_ranking;
             CREATE INDEX IF NOT EXISTS scores_scope_ranking ON scores(scope, course, ms, achievedAt, id)`);
         if (!columns('tracks').length) db.exec(tracksTable('tracks'));

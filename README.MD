@@ -35,11 +35,15 @@ their rows belong to the legacy scope.
 Scores are ordered by `ms ASC`, then `achievedAt ASC`, then canonical id for
 otherwise exact ties. Unknown courses return `[]`. `limit` must occur at most once
 and be a positive safe integer (maximum 9007199254740991); omit it for all scores.
-GET returns exactly:
+GET returns rows like:
 
 ```json
-[{"name":"VIM","ms":12345,"platform":"3ds","achievedAt":1792956000}]
+[{"name":"VIM","ms":12345,"platform":"3ds","achievedAt":1792956000,"submittedAt":1792956042}]
 ```
+
+`achievedAt` is the console's clock; `submittedAt` is the server's receive time of the first submission (Unix
+seconds), `null` for scores stored before it was recorded. A retry never changes it. Clients ignore fields they don't
+know, so further fields may be added.
 
 POST accepts `Content-Type: application/json`, at most 4096 bytes, with **only**
 these five fields and the optional `scope`:
@@ -59,7 +63,7 @@ these five fields and the optional `scope`:
 
 Keep the same id across retries. After validating the request, a duplicate id
 returns the original row unchanged, even when the new valid fields differ.
-Both 200 and 201 return `{id,scope,course,name,ms,platform,achievedAt}` (`scope` is `""` for the legacy scope). The platform is
+Both 200 and 201 return `{id,scope,course,name,ms,platform,achievedAt,submittedAt}` (`scope` is `""` for the legacy scope). The platform is
 assigned exclusively from the token's `azp` claim (`3ds`, `xbox`, `switch` or `gba`); never send it
 in the body. Sync the console clock before submitting; do not send milliseconds
 for `achievedAt`.
