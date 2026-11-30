@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { openapi } from './openapi.js';
+import { createAdmin } from './admin.js';
 
 const coursePattern = /^[a-z0-9_-]{1,31}$/;
 // A pretix shop + event: <host>[:<port>][<path prefix>]/<organizer>/<event>. Requests without one use the legacy scope ''.
@@ -23,6 +24,14 @@ export function createApp({
     consoleSwitch = process.env.OAUTH_CONSOLE_SWITCH_CLIENT_ID,
     consoleGba = process.env.OAUTH_CONSOLE_GBA_CLIENT_ID,
     jwks,
+    // The admin page's OIDC login (a confidential client of the same realm unless oidcIssuer says otherwise).
+    oidcIssuer = issuer,
+    oidcClientId = process.env.OAUTH_CLIENT_ID,
+    oidcClientSecret = process.env.OAUTH_CLIENT_SECRET,
+    sessionSecret = process.env.SESSION_SECRET,
+    appBaseUrl = process.env.APP_BASE_URL,
+    adminRoleClient = process.env.ADMIN_ROLE_CLIENT || 'realm-management',
+    adminRole = process.env.ADMIN_ROLE || 'manage-users',
     now = () => Date.now(),
     rateLimit = 60,
 } = {}) {
@@ -47,6 +56,10 @@ export function createApp({
     const byId = db.prepare('SELECT id, scope, course, name, ms, platform, achievedAt, submittedAt FROM scores WHERE id = ?');
     const ranking = db.prepare('SELECT name, ms, platform, achievedAt, submittedAt FROM scores WHERE scope = ? AND course = ? ORDER BY ms, achievedAt, id LIMIT ?');
     const courses = db.prepare('SELECT course, COUNT(*) AS count, MIN(ms) AS bestMs FROM scores WHERE scope = ? GROUP BY course ORDER BY course');
+    const admin = createAdmin({
+        db, now, issuer: oidcIssuer, clientId: oidcClientId, clientSecret: oidcClientSecret, sessionSecret,
+        baseUrl: appBaseUrl, roleClient: adminRoleClient, role: adminRole,
+    });
     const buckets = new Map();
     const send = (res, status, value, headers = {}) => {
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
@@ -157,6 +170,7 @@ export function createApp({
                 return send(res, 200, { status: 'ok' });
             }
             if (req.method === 'GET' && url.pathname === '/openapi.json') return send(res, 200, openapi);
+            if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await admin(req, res, url);
             if (req.method === 'GET' && url.pathname === '/api/courses') {
                 const scope = queryScope(url);
                 if (scope === undefined) return send(res, 400, { error: 'Invalid scope' });

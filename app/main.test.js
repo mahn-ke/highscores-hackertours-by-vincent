@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { DatabaseSync } from 'node:sqlite';
@@ -314,4 +316,287 @@ test('submittedAt is the server receive time and survives idempotent retries', a
     assert.deepEqual((await (await fetch(`${base}/api/scores/ccchh`)).json()).map(score => score.submittedAt), [nowSeconds]);
     assert.deepEqual((await (await fetch(`${base}/api/scores/ccchh?scope=${shop}`)).json()).map(score => score.submittedAt), [nowSeconds + 125]);
     assert.equal((await post({ ...valid, id: 'f'.repeat(32), submittedAt: nowSeconds })).status, 400, 'clients cannot set it');
+});
+
+// A local stand-in for Keycloak: discovery, JWKS and a token endpoint that checks the client secret and PKCE.
+// The "browser login" at the authorization endpoint is skipped: authorize() hands out a code for a user directly.
+async function fakeSso(t) {
+    const keys = await generateKeyPair('RS256');
+    const publicJwk = { ...await exportJWK(keys.publicKey), kid: 'sso', alg: 'RS256', use: 'sig' };
+    const codes = new Map();
+    const requests = [];
+    const server = createServer(async (req, res) => {
+        const url = new URL(req.url, sso.issuer);
+        url.pathname = url.pathname.replace(/^\/realms\/test/, '');
+        const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+        if (url.pathname === '/.well-known/openid-configuration') {
+            return json(200, { issuer: sso.issuer, authorization_endpoint: `${sso.issuer}/auth`, token_endpoint: `${sso.issuer}/token`, jwks_uri: `${sso.issuer}/certs` });
+        }
+        if (url.pathname === '/certs') return json(200, { keys: [publicJwk] });
+        if (url.pathname !== '/token' || req.method !== 'POST') return json(404, {});
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const form = new URLSearchParams(body);
+        requests.push(Object.fromEntries(form));
+        const grant = codes.get(form.get('code'));
+        codes.delete(form.get('code'));
+        if (form.get('client_id') !== 'highscores-admin' || form.get('client_secret') !== 'admin-secret' || !grant ||
+            form.get('grant_type') !== 'authorization_code' || form.get('redirect_uri') !== grant.redirectUri ||
+            createHash('sha256').update(form.get('code_verifier') || '').digest('base64url') !== grant.challenge) {
+            return json(400, { error: 'invalid_grant' });
+        }
+        const sign = claims => new SignJWT({ sub: grant.user.sub, ...claims }).setProtectedHeader({ alg: 'RS256', kid: 'sso' })
+            .setIssuer(grant.issuer ?? sso.issuer).setIssuedAt(nowSeconds).setExpirationTime(nowSeconds + 300).sign(keys.privateKey);
+        json(200, {
+            token_type: 'Bearer',
+            id_token: await sign({ aud: 'highscores-admin', azp: 'highscores-admin', nonce: grant.nonce, preferred_username: grant.user.name }),
+            access_token: await sign({ aud: 'account', azp: grant.azp ?? 'highscores-admin', resource_access: grant.user.access }),
+        });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    const sso = {
+        issuer: `http://127.0.0.1:${server.address().port}/realms/test`, codes, requests,
+        authorize(location, user, overrides = {}) {
+            const target = new URL(location);
+            const code = randomUUID();
+            codes.set(code, {
+                user, nonce: target.searchParams.get('nonce'), challenge: target.searchParams.get('code_challenge'),
+                redirectUri: target.searchParams.get('redirect_uri'), ...overrides,
+            });
+            return { code, state: target.searchParams.get('state') };
+        },
+    };
+    return sso;
+}
+const adminUser = { sub: 'user-admin', name: 'vincent', access: { 'realm-management': { roles: ['view-users', 'manage-users'] }, account: { roles: ['manage-account'] } } };
+const plainUser = { sub: 'user-plain', name: 'guest', access: { account: { roles: ['manage-account', 'manage-users'] }, 'realm-management': { roles: ['view-users'] } } };
+const cookieOf = response => response.headers.getSetCookie().map(line => line.split(';')[0]).filter(pair => !pair.endsWith('=')).join('; ');
+
+async function adminFixture(t, options = {}) {
+    const sso = await fakeSso(t);
+    const app = await fixture(t, {
+        oidcIssuer: sso.issuer, oidcClientId: 'highscores-admin', oidcClientSecret: 'admin-secret',
+        sessionSecret: 'test-session-secret-of-at-least-32-characters', appBaseUrl: 'http://placeholder.invalid', ...options,
+    });
+    return { ...app, sso };
+}
+// The app's base URL is only known after listen, so the fixture starts a second app on the same database when needed.
+async function adminApp(t) {
+    const directory = `.test-data-admin-${process.pid}-${randomUUID()}`;
+    mkdirSync(directory);
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const databasePath = `${directory}/scores.sqlite`;
+    const sso = await fakeSso(t);
+    const port = await new Promise(resolve => {
+        const probe = createServer().listen(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
+    });
+    const server = createApp({
+        databasePath, issuer, console3ds: 'console-3ds', consoleXbox: 'console-xbox', consoleSwitch: 'console-switch', consoleGba: 'console-gba',
+        jwks, now: () => nowSeconds * 1000, oidcIssuer: sso.issuer, oidcClientId: 'highscores-admin', oidcClientSecret: 'admin-secret',
+        sessionSecret: 'test-session-secret-of-at-least-32-characters', appBaseUrl: `http://127.0.0.1:${port}`,
+    });
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    const base = `http://127.0.0.1:${port}`;
+    const auth = await token();
+    const post = async body => fetch(`${base}/api/scores`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${auth}` }, body: JSON.stringify(body),
+    });
+    const login = async (user, overrides) => {
+        const start = await fetch(`${base}/admin/login`, { redirect: 'manual' });
+        assert.equal(start.status, 302);
+        const location = start.headers.get('location');
+        const { code, state } = sso.authorize(location, user, overrides);
+        return fetch(`${base}/admin/callback?${new URLSearchParams({ code, state })}`, { redirect: 'manual', headers: { Cookie: cookieOf(start) } });
+    };
+    const session = async user => {
+        const response = await login(user);
+        assert.equal(response.status, 303);
+        assert.equal(response.headers.get('location'), '/admin');
+        return cookieOf(response);
+    };
+    const page = async (cookie, query = '') => fetch(`${base}/admin${query}`, { headers: cookie ? { Cookie: cookie } : {} });
+    const csrfOf = html => /name="csrf" value="([^"]+)"/.exec(html)?.[1];
+    const submit = (cookie, fields, headers = {}) => fetch(`${base}/admin/scores`, {
+        method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: base, ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    });
+    return { base, post, sso, login, session, page, csrfOf, submit, databasePath };
+}
+const seedScores = async post => {
+    for (const [index, [course, name, ms, scope]] of [
+        ['ccchh', 'VIM', 12345, undefined], ['ccchh', 'ABC', 9000, undefined], ['desy', 'XYZ', 50000, undefined],
+        ['ccchh', 'LIV', 7777, shop], ['flora', 'FLO', 8888, shop], ['ccchh', 'LOC', 6666, localShop],
+        ['ccchh', 'OLD', 5555, 'tickets.hamburg.ccc.de/hackertours/39c3ht'],
+    ].entries()) {
+        const body = { id: String(index + 1).repeat(32), course, name, ms, achievedAt: nowSeconds - 7200 };
+        assert.equal((await post(scope ? { ...body, scope } : body)).status, 201);
+    }
+};
+
+test('admin: without OIDC configuration the page is unavailable and shows no data', async t => {
+    const { base, post } = await fixture(t, { oidcClientId: '', oidcClientSecret: '', sessionSecret: '', appBaseUrl: '' });
+    assert.equal((await post()).status, 201);
+    const response = await fetch(`${base}/admin`);
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(await response.text(), /VIM|ccchh/);
+    const short = await fixture(t, { oidcClientId: 'a', oidcClientSecret: 'b', sessionSecret: 'too-short', appBaseUrl: 'https://x.example' });
+    assert.equal((await fetch(`${short.base}/admin/login`, { redirect: 'manual' })).status, 503);
+});
+
+test('admin: anonymous users and non-admins see no data and cannot change scores', async t => {
+    const app = await adminApp(t);
+    await seedScores(app.post);
+    const anonymous = await app.page();
+    assert.equal(anonymous.status, 200);
+    const anonymousHtml = await anonymous.text();
+    assert.match(anonymousHtml, /href="\/admin\/login"/);
+    assert.doesNotMatch(anonymousHtml, /VIM|ccchh|12345|csrf/);
+    assert.doesNotMatch(await (await app.page(undefined, '?server=&event=')).text(), /VIM|ccchh/);
+    assert.equal((await app.submit(undefined, { id: '1'.repeat(32), action: 'delete', csrf: 'x' })).status, 401);
+    // A forged or foreign cookie is no session.
+    assert.doesNotMatch(await (await app.page('ht_admin=eyJhbGciOiJub25lIn0.e30.')).text(), /VIM/);
+
+    const plain = await app.session(plainUser);
+    const denied = await app.page(plain);
+    assert.equal(denied.status, 403);
+    const deniedHtml = await denied.text();
+    assert.match(deniedHtml, /Not authorised/);
+    assert.doesNotMatch(deniedHtml, /VIM|ccchh|12345|<table/);
+    const plainCsrf = app.csrfOf(deniedHtml);
+    assert.ok(plainCsrf, 'the logout form carries a token');
+    assert.equal((await app.submit(plain, { id: '1'.repeat(32), action: 'delete', csrf: plainCsrf })).status, 403);
+    assert.equal((await app.submit(plain, { id: '1'.repeat(32), action: 'update', name: 'HAX', time: '0:00.001', csrf: plainCsrf })).status, 403);
+    assert.deepEqual((await (await fetch(`${app.base}/api/scores/ccchh`)).json()).map(row => row.name), ['ABC', 'VIM']);
+});
+
+test('admin: lists every course of the selected server and event with Berlin times', async t => {
+    const app = await adminApp(t);
+    await seedScores(app.post);
+    const cookie = await app.session(adminUser);
+    const response = await app.page(cookie);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-security-policy'), /default-src 'none'/);
+    const html = await response.text();
+    // Servers: legacy first, then the hosts; the legacy scope is selected by default.
+    assert.deepEqual([...html.matchAll(/<select name="server"[^>]*>(.*?)<\/select>/gs)][0][1].match(/<option[^>]*>[^<]*/g),
+        ['<option value="" selected>legacy (no scope)', '<option value="127.0.0.1:8345">127.0.0.1:8345', '<option value="tickets.hamburg.ccc.de">tickets.hamburg.ccc.de']);
+    assert.deepEqual([...html.matchAll(/<h2>([^<]+)<\/h2>/g)].map(match => match[1]), ['ccchh', 'desy']);
+    assert.match(html, /<th>Rank<\/th><th>Name<\/th><th>Time<\/th><th>Platform<\/th>/);
+    assert.match(html, /<td>1<\/td>\s*<td class="n"><input[^>]*value="ABC"/);
+    assert.match(html, /value="0:09.000"/);
+    // 19:20 UTC on 2026-10-25, the day summer time ended: CET, UTC+1.
+    assert.match(html, /<td>3ds<\/td><td>2026-10-25 18:20:00<\/td><td>2026-10-25 20:20:00<\/td>/);
+    assert.doesNotMatch(html, /LIV|LOC|FLO|OLD/);
+
+    const live = await (await app.page(cookie, `?server=tickets.hamburg.ccc.de&event=${encodeURIComponent('hackertours/40c3ht')}`)).text();
+    assert.deepEqual([...live.matchAll(/<h2>([^<]+)<\/h2>/g)].map(match => match[1]), ['ccchh', 'flora']);
+    assert.match(live, /value="LIV"/);
+    assert.match(live, /<option value="hackertours\/39c3ht">hackertours\/39c3ht<\/option><option value="hackertours\/40c3ht" selected>/);
+    assert.doesNotMatch(live, /VIM|LOC|OLD/);
+    // An event of another server falls back to the server's first event.
+    const fallback = await (await app.page(cookie, '?server=tickets.hamburg.ccc.de&event=nope')).text();
+    assert.match(fallback, /value="OLD"/);
+    assert.doesNotMatch(fallback, /LIV/);
+    // Summer time is UTC+2, and NULL submission times (scores stored before they were recorded) show a dash.
+    const db = new DatabaseSync(app.databasePath);
+    db.prepare('UPDATE scores SET achievedAt = ?, submittedAt = NULL WHERE name = ?').run(1782907200, 'ABC'); // 2026-07-01 12:00 UTC
+    db.close();
+    assert.match(await (await app.page(cookie)).text(), /<td>2026-07-01 14:00:00<\/td><td>–<\/td>/);
+});
+
+test('admin: edits and deletes scores', async t => {
+    const app = await adminApp(t);
+    await seedScores(app.post);
+    const cookie = await app.session(adminUser);
+    const csrf = app.csrfOf(await (await app.page(cookie)).text());
+    const edited = await app.submit(cookie, { id: '1'.repeat(32), action: 'update', name: 'neo', time: '0:08.500', csrf });
+    assert.equal(edited.status, 303);
+    assert.equal(edited.headers.get('location'), '/admin?server=&event=&done=updated');
+    assert.deepEqual((await (await fetch(`${app.base}/api/scores/ccchh`)).json()).map(({ name, ms, submittedAt }) => [name, ms, submittedAt]),
+        [['NEO', 8500, nowSeconds], ['ABC', 9000, nowSeconds]]);
+    assert.equal((await app.submit(cookie, { id: '4'.repeat(32), action: 'update', name: 'L1V', time: '7000', csrf })).headers.get('location'),
+        `/admin?server=tickets.hamburg.ccc.de&event=hackertours%2F40c3ht&done=updated`);
+    assert.equal((await (await fetch(`${app.base}/api/scores/ccchh?scope=${shop}`)).json())[0].ms, 7000);
+    for (const [name, time] of [['ABCD', '0:01.000'], ['', '0:01.000'], ['A B', '0:01.000'], ['ABC', '0:00.000'], ['ABC', '100:00.000'], ['ABC', '1:60.000'], ['ABC', 'soon']]) {
+        assert.equal((await app.submit(cookie, { id: '2'.repeat(32), action: 'update', name, time, csrf })).status, 400, `${name} ${time}`);
+    }
+    assert.equal((await app.submit(cookie, { id: 'f'.repeat(32), action: 'delete', csrf })).status, 404);
+    const deleted = await app.submit(cookie, { id: '2'.repeat(32), action: 'delete', csrf });
+    assert.equal(deleted.status, 303);
+    assert.equal(deleted.headers.get('location'), '/admin?server=&event=&done=deleted');
+    assert.deepEqual((await (await fetch(`${app.base}/api/scores/ccchh`)).json()).map(row => row.name), ['NEO']);
+    assert.match(await (await app.page(cookie, '?server=&event=&done=deleted')).text(), /Score deleted\./);
+});
+
+test('admin: score changes and logout need the session\'s CSRF token from the same origin', async t => {
+    const app = await adminApp(t);
+    await seedScores(app.post);
+    const cookie = await app.session(adminUser);
+    const csrf = app.csrfOf(await (await app.page(cookie)).text());
+    const other = await app.session(adminUser);
+    const otherCsrf = app.csrfOf(await (await app.page(other)).text());
+    assert.notEqual(csrf, otherCsrf);
+    const remove = { id: '1'.repeat(32), action: 'delete' };
+    for (const [fields, headers] of [[remove, {}], [{ ...remove, csrf: '' }, {}], [{ ...remove, csrf: 'guess' }, {}], [{ ...remove, csrf: otherCsrf }, {}],
+        [{ ...remove, csrf }, { Origin: 'https://evil.example' }], [{ ...remove, csrf }, { Origin: 'null' }], [{ ...remove, csrf }, { 'Sec-Fetch-Site': 'cross-site' }]]) {
+        assert.equal((await app.submit(cookie, fields, headers)).status, 403, JSON.stringify([fields, headers]));
+    }
+    assert.equal((await app.submit(cookie, { ...remove, csrf }, { 'Content-Type': 'text/plain' })).status, 400);
+    assert.equal((await (await fetch(`${app.base}/api/scores/ccchh`)).json()).length, 2);
+    assert.equal((await app.submit(cookie, { ...remove, csrf }, { 'Sec-Fetch-Site': 'same-origin' })).status, 303);
+    const logout = (fields, headers = {}) => fetch(`${app.base}/admin/logout`, {
+        method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookie, Origin: app.base, ...headers },
+    });
+    assert.equal((await logout({ csrf: otherCsrf })).status, 403);
+    const out = await logout({ csrf });
+    assert.equal(out.status, 303);
+    assert.match(out.headers.getSetCookie()[0], /^ht_admin=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0$/);
+});
+
+test('admin: the login checks state, nonce, PKCE, the client and the issuer', async t => {
+    const app = await adminApp(t);
+    await seedScores(app.post);
+    const start = await fetch(`${app.base}/admin/login`, { redirect: 'manual' });
+    const target = new URL(start.headers.get('location'));
+    assert.equal(target.origin + target.pathname, `${app.sso.issuer}/auth`);
+    assert.equal(target.searchParams.get('client_id'), 'highscores-admin');
+    assert.equal(target.searchParams.get('redirect_uri'), `${app.base}/admin/callback`);
+    assert.equal(target.searchParams.get('code_challenge_method'), 'S256');
+    assert.match(target.searchParams.get('scope'), /\bopenid\b/);
+    assert.match(start.headers.getSetCookie()[0], /^ht_admin_flow=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600$/);
+    const flowCookie = cookieOf(start);
+    const { code, state } = app.sso.authorize(target.href, adminUser);
+    const callback = (query, cookie = flowCookie) => fetch(`${app.base}/admin/callback?${new URLSearchParams(query)}`, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
+    assert.equal((await callback({ code, state: 'forged' })).status, 400);
+    assert.equal((await callback({ code, state }, '')).status, 400);
+    assert.equal((await callback({ error: 'access_denied', state })).status, 401);
+    // The flow cookie cannot pass as a session.
+    assert.equal((await app.page(flowCookie.replace('ht_admin_flow=', 'ht_admin='))).status, 200);
+    assert.doesNotMatch(await (await app.page(flowCookie.replace('ht_admin_flow=', 'ht_admin='))).text(), /VIM/);
+    for (const overrides of [{ nonce: 'replayed' }, { challenge: 'other' }, { azp: 'another-client' }, { issuer: 'https://evil.example/realms/test' }]) {
+        const response = await app.login(adminUser, overrides);
+        assert.equal(response.status, 401, JSON.stringify(overrides));
+        assert.equal(cookieOf(response), '', JSON.stringify(overrides));
+    }
+    const good = await app.login(adminUser);
+    assert.equal(good.status, 303);
+    const sent = app.sso.requests.at(-1);
+    assert.equal(sent.client_secret, 'admin-secret');
+    assert.ok(sent.code_verifier.length >= 43);
+    // Codes are single-use at the provider, and the flow cookie is cleared after the callback.
+    assert.match(good.headers.getSetCookie()[0], /^ht_admin_flow=; .*Max-Age=0/);
+    assert.match(await (await app.page(cookieOf(good))).text(), /value="VIM"/);
+});
+
+test('admin: cookies are Secure and __Host- prefixed for an https base URL', async t => {
+    const { base } = await adminFixture(t, { appBaseUrl: 'https://highscores.example/' });
+    const start = await fetch(`${base}/admin/login`, { redirect: 'manual' });
+    assert.equal(start.status, 302);
+    assert.equal(new URL(start.headers.get('location')).searchParams.get('redirect_uri'), 'https://highscores.example/admin/callback');
+    assert.match(start.headers.getSetCookie()[0], /^__Host-ht_admin_flow=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600; Secure$/);
 });

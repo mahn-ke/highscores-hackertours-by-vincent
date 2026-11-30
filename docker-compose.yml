@@ -12,6 +12,14 @@ services:
       - OAUTH_CONSOLE_SWITCH_CLIENT_ID=${OAUTH_CONSOLE_SWITCH_CLIENT_ID:-}
       - OAUTH_CONSOLE_GBA_CLIENT_ID=${OAUTH_CONSOLE_GBA_CLIENT_ID:-}
       - DATABASE_PATH=/data/scores.sqlite
+      # Admin page (/admin): Keycloak client and repository secrets from mahn-ke/repos (modules/oauth_client);
+      # SESSION_SECRET is set by hand. Without them /admin answers 503 and the API keeps working.
+      - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}
+      - OAUTH_CLIENT_SECRET=${OAUTH_CLIENT_SECRET:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - APP_BASE_URL=${APP_BASE_URL:-https://highscores.hackertours.by.vincent.mahn.ke}
+      - ADMIN_ROLE_CLIENT=${ADMIN_ROLE_CLIENT:-realm-management}
+      - ADMIN_ROLE=${ADMIN_ROLE:-manage-users}
     volumes:
       - scores:/data
     ports:
