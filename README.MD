@@ -90,8 +90,11 @@ return `{"event":"40c3ht","tracks":[{"id":123,"startsAt":1798462200,"gleis":1}]}
 
 An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there
 (unless an admin deletes the assignment on the [admin page](#admin-page); the id is then unseen again).
-Unseen ids are placed in start order. Each goes to the Gleis that has no departure at that time and has been
-idle longest before it, ties going to Gleis 1, so tours that start together always split. A known id with a
+Unseen ids are placed in start order (then id). Each goes to **Gleis 1** unless a tour there departs less than 15
+minutes before or after it (a board shows a tour until 15 minutes after its start, so it couldn't show both in time);
+then to Gleis 2. When both are taken in that window (three departures within 15 minutes), it goes to the Gleis with
+fewer such neighbours, ties to Gleis 1, and the server logs a warning. So Gleis 2 is only used when departures are
+close together, e.g. for the second of two tours that start together. A known id with a
 changed `startsAt` keeps its Gleis. Ids missing from a report are kept. Every scope has its own map, assigned by
 the same rule, so equal tour lists on two shops get equal Gleise. PUT shares the per-client quota with
 score submissions.

@@ -158,13 +158,17 @@ test('tracks: simultaneous departures split, Gleise alternate and never change',
     const gleisOf = map => Object.fromEntries(map.tracks.map(row => [row.id, row.gleis]));
     const map = await first.json();
     assert.deepEqual(map.tracks.map(row => row.id), [10, 20, 21, 30, 31, 40]);
-    assert.deepEqual(gleisOf(map), { 10: 1, 20: 2, 21: 1, 30: 1, 31: 2, 40: 1 });
+    // Gleis 1 unless a tour there departs within 15 minutes: only the second of two simultaneous tours takes Gleis 2.
+    assert.deepEqual(gleisOf(map), { 10: 1, 20: 1, 21: 2, 30: 1, 31: 2, 40: 1 });
     // The Switch reports the same list plus a new evening slot and a moved Flora: nothing announced changes.
     const second = await (await put([...day.slice(0, 5), { id: 40, startsAt: at(15, 30) }, { id: 50, startsAt: at(17) }], 'console-switch')).json();
-    assert.deepEqual(gleisOf(second), { ...gleisOf(map), 50: 2 });
+    assert.deepEqual(gleisOf(second), { ...gleisOf(map), 50: 1 });
     assert.equal(second.tracks.find(row => row.id === 40).startsAt, at(15, 30));
-    // A slot inserted before announced ones goes to the Gleis idle longest at its own start time.
+    // 14:20 has neighbours within 15 minutes on both Gleise (14:15 and 14:30 on 1, 14:30 on 2): the fewer wins.
     assert.equal(gleisOf(await (await put([{ id: 60, startsAt: at(14, 20) }])).json())[60], 2);
+    // A tour 10 minutes after a Gleis-1 departure goes to Gleis 2; 15 minutes after, Gleis 1 is free again.
+    const near = gleisOf(await (await put([{ id: 70, startsAt: at(18) }, { id: 71, startsAt: at(18, 10) }, { id: 72, startsAt: at(18, 25) }])).json());
+    assert.deepEqual([near[70], near[71], near[72]], [1, 2, 1]);
     assert.deepEqual(await (await fetch(`${base}/api/tracks/40c3ht`)).json(), await (await put([])).json());
     assert.deepEqual((await (await fetch(`${base}/api/tracks/other`)).json()).tracks, []);
 });
@@ -708,22 +712,22 @@ test('admin Gleise: tours grouped by day with Gleis badges, boards and series ti
     assert.match(html, /<input type="hidden" name="view" value="gleise">/);
     assert.match(html, /<a href="[^"]*view=gleise[^"]*" aria-current="page">Gleise<\/a>/);
     assert.deepEqual([...html.matchAll(/<h3>([^<]+)<\/h3>/g)].map(match => match[1]), ['Sun, 27 Dec 2026', 'Mon, 28 Dec 2026']);
-    const rows = [...html.matchAll(/<tr><td>(\d\d:\d\d)<\/td><td>(\d+)<\/td><td>([^<]*)<\/td><td><span class="gleis g(\d)">Gleis \d<\/span><\/td>\s*<td>(\w+)<\/td><td>([^<]+)<\/td>/g)]
+    const rows = [...html.matchAll(/<tr><td>(\d\d:\d\d)<\/td><td title="Tour id (\d+)">([^<]*)<\/td><td><span class="gleis g(\d)">Gleis \d<\/span><\/td>\s*<td>(\w+)<\/td><td>([^<]+)<\/td>/g)]
         .map(match => match.slice(1));
     // Start times are the wall-clock seconds as given (not converted); assigned is Europe/Berlin (CET on 2026-10-25).
     assert.deepEqual(rows, [
-        ['12:00', '7999', '–', '1', 'switch', '2026-10-25 20:20:00'],
-        ['16:30', '7002', 'Women’s work in the harbor &#38; &#60;at&#62; sea (English)', '1', 'switch', '2026-10-25 20:20:00'],
-        ['16:30', '7001', 'Alsterdampfer St. Georg (Deutsch)', '2', 'switch', '2026-10-25 20:20:00'],
+        ['12:00', '7999', '#7999', '1', 'switch', '2026-10-25 20:20:00'],
+        ['16:30', '7001', 'Alsterdampfer St. Georg (Deutsch)', '1', 'switch', '2026-10-25 20:20:00'],
+        ['16:30', '7002', 'Women’s work in the harbor &#38; &#60;at&#62; sea (English)', '2', 'switch', '2026-10-25 20:20:00'],
         ['10:00', '7003', 'Flora (Deutsch)', '1', 'switch', '2026-10-25 20:20:00'],
     ]);
     // A departure board per day with one column per Gleis.
     const firstDay = html.slice(html.indexOf('<h3>Sun'), html.indexOf('<h3>Mon'));
     const boards = [...firstDay.matchAll(/<section><h4><span class="gleis g(\d)">[^<]*<\/span><\/h4><ol>(.*?)<\/ol><\/section>/g)]
-        .map(match => [match[1], [...match[2].matchAll(/<li><time>([^<]+)<\/time>([^<]+)<\/li>/g)].map(li => `${li[1]} ${li[2]}`)]);
+        .map(match => [match[1], [...match[2].matchAll(/<li title="Tour id \d+"><time>([^<]+)<\/time>([^<]+)<\/li>/g)].map(li => `${li[1]} ${li[2]}`)]);
     assert.deepEqual(boards, [
-        ['1', ['12:00 #7999', '16:30 Women’s work in the harbor &#38; &#60;at&#62; sea (English)']],
-        ['2', ['16:30 Alsterdampfer St. Georg (Deutsch)']],
+        ['1', ['12:00 #7999', '16:30 Alsterdampfer St. Georg (Deutsch)']],
+        ['2', ['16:30 Women’s work in the harbor &#38; &#60;at&#62; sea (English)']],
     ]);
     assert.match(html, /event series listing/);
     assert.match(html, /gets a new Gleis at the next console report \(PUT\)/);
@@ -741,8 +745,8 @@ test('admin Gleise: titles of a single event and fallbacks to ids when the looku
     await app.putTracks(single, [{ id: 10, startsAt: wallClock(1, 14, 15) }, { id: 20, startsAt: wallClock(1, 14, 30) }]);
     const cookie = await app.session(adminUser);
     const html = await gleisPage(app, cookie, single);
-    assert.match(html, /<td>10<\/td><td>Day 1: 14:15 – DESY \(English\)<\/td>/);
-    assert.match(html, /<td>20<\/td><td>Day 1: 14:30 – Senderkombinat<\/td>/);
+    assert.match(html, /<td title="Tour id 10">Day 1: 14:15 – DESY \(English\)<\/td>/);
+    assert.match(html, /<td title="Tour id 20">Day 1: 14:30 – Senderkombinat<\/td>/);
     assert.match(html, /single event listing/);
     for (const [event, reason] of [['broken', /the shop answered HTTP 500/], ['garbage', /no valid JSON/], ['huge', /too large/],
         ['redirect', /HTTP 302/], ['missing', /HTTP 404/]]) {
@@ -751,13 +755,13 @@ test('admin Gleise: titles of a single event and fallbacks to ids when the looku
         const fallback = await gleisPage(app, cookie, scope);
         assert.match(fallback, /Tour titles unavailable \(([^)]*)\); showing tour ids only\./, event);
         assert.match(fallback, reason, event);
-        assert.match(fallback, /<td>7001<\/td><td>–<\/td><td><span class="gleis g1">Gleis 1<\/span>/, event);
+        assert.match(fallback, /<td title="Tour id 7001">#7001<\/td><td><span class="gleis g1">Gleis 1<\/span>/, event);
     }
     // Legacy maps name no shop.
     await app.putTracks(undefined, [{ id: 5, startsAt: wallClock(1, 9) }]);
     const legacy = await (await app.page(cookie, '?server=&event=&view=gleise')).text();
     assert.match(legacy, /Tour titles unavailable \(the legacy scope names no shop\)/);
-    assert.match(legacy, /<td>09:00<\/td><td>5<\/td><td>–<\/td>/);
+    assert.match(legacy, /<td>09:00<\/td><td title="Tour id 5">#5<\/td>/);
 });
 
 test('admin Gleise: the title lookup refuses IP literals, local names, other ports and private addresses', async t => {

@@ -15,6 +15,7 @@ const earliestAchievement = 1577836800; // 2020-01-01, well before either consol
 const latestDeparture = 4102444800; // 2100-01-01; tour start times are the consoles' local wall-clock seconds.
 const maxTours = 300;
 const gleise = [1, 2];
+const departureWindow = 15 * 60; // a board shows a tour until 15 minutes after its start
 
 export function createApp({
     databasePath = process.env.DATABASE_PATH || '/data/scores.sqlite',
@@ -127,9 +128,11 @@ export function createApp({
     const trackMap = (scope, event) => ({ event, tracks: trackRows.all(scope, event) });
     const moveTrack = db.prepare('UPDATE tracks SET startsAt = ? WHERE scope = ? AND event = ? AND itemId = ?');
     const insertTrack = db.prepare('INSERT INTO tracks (scope, event, itemId, startsAt, gleis, platform, assignedAt) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    // Assigned Gleise never change. Each unseen tour goes to the Gleis that has no departure at its start time and
-    // has been idle the longest before it, so tours starting together always split and the load alternates.
-    // Every scope has its own map, so equal tour lists on two shops get equal Gleise.
+    // Assigned Gleise never change. Each unseen tour goes to Gleis 1 unless Gleis 1 is occupied: a tour there departs
+    // less than a board's grace window (15 minutes) before or after it, so a board couldn't show both in time. Then it
+    // goes to the first Gleis free in that window; when none is (three departures within 15 minutes), to the one with
+    // the fewest such neighbours, ties to the lower number. Every scope has its own map, so equal tour lists on two
+    // shops get equal Gleise.
     const assignTracks = (scope, event, tours, platform) => {
         db.exec('BEGIN IMMEDIATE');
         try {
@@ -146,19 +149,15 @@ export function createApp({
             fresh.sort((a, b) => a.startsAt - b.startsAt || a.id - b.id);
             const placed = [...known.values()];
             for (const tour of fresh) {
-                const candidates = gleise.map(gleis => {
-                    const before = placed.filter(row => row.gleis === gleis && row.startsAt <= tour.startsAt);
-                    return {
-                        gleis,
-                        busy: before.some(row => row.startsAt === tour.startsAt),
-                        last: before.reduce((latest, row) => Math.max(latest, row.startsAt), -Infinity),
-                    };
-                });
-                const open = candidates.filter(candidate => !candidate.busy);
-                if (!open.length) console.warn(`More than ${gleise.length} tours of ${scope || 'legacy'} ${event} start at ${tour.startsAt}`);
-                const choice = (open.length ? open : candidates).reduce((best, candidate) => candidate.last < best.last ? candidate : best);
-                insertTrack.run(scope, event, tour.id, tour.startsAt, choice.gleis, platform, Math.floor(now() / 1000));
-                placed.push({ id: tour.id, startsAt: tour.startsAt, gleis: choice.gleis });
+                const conflicts = gleis => placed.filter(row => row.gleis === gleis &&
+                    Math.abs(row.startsAt - tour.startsAt) < departureWindow).length;
+                let choice = gleise.find(gleis => conflicts(gleis) === 0);
+                if (choice === undefined) {
+                    console.warn(`More than ${gleise.length} tours of ${scope || 'legacy'} ${event} depart within 15 minutes of ${tour.startsAt}`);
+                    choice = gleise.reduce((best, gleis) => conflicts(gleis) < conflicts(best) ? gleis : best);
+                }
+                insertTrack.run(scope, event, tour.id, tour.startsAt, choice, platform, Math.floor(now() / 1000));
+                placed.push({ id: tour.id, startsAt: tour.startsAt, gleis: choice });
             }
             db.exec('COMMIT');
         } catch (error) {

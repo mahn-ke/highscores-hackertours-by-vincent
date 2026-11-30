@@ -367,10 +367,10 @@ nav.tabs{margin:12px 0;display:flex;gap:16px}nav.tabs a[aria-current]{font-weigh
             for (const [day, list] of days) {
                 const used = [...new Set([1, 2, ...list.map(tour => tour.gleis)])].sort((a, b) => a - b);
                 html += `<h3>${escape(day)}</h3><div class="board">${used.map(gleis => `<section><h4>${badge(gleis)}</h4><ol>${list.filter(tour => tour.gleis === gleis)
-                    .map(tour => `<li><time>${wallClockTime(tour.startsAt)}</time>${escape(title(tour.itemId) ?? `#${tour.itemId}`)}</li>`).join('') || '<li>–</li>'}</ol></section>`).join('')}</div>
-<div class="wrap"><table><thead><tr><th>Start</th><th>Tour id</th><th>Title</th><th>Gleis</th><th>Reported by</th><th>Assigned (Berlin)</th><th></th></tr></thead><tbody>`;
+                    .map(tour => `<li title="Tour id ${escape(tour.itemId)}"><time>${wallClockTime(tour.startsAt)}</time>${escape(title(tour.itemId) ?? `#${tour.itemId}`)}</li>`).join('') || '<li>–</li>'}</ol></section>`).join('')}</div>
+<div class="wrap"><table><thead><tr><th>Start</th><th>Tour</th><th>Gleis</th><th>Reported by</th><th>Assigned (Berlin)</th><th></th></tr></thead><tbody>`;
                 for (const tour of list) {
-                    html += `<tr><td>${wallClockTime(tour.startsAt)}</td><td>${escape(tour.itemId)}</td><td>${escape(title(tour.itemId) ?? '–')}</td><td>${badge(tour.gleis)}</td>
+                    html += `<tr><td>${wallClockTime(tour.startsAt)}</td><td title="Tour id ${escape(tour.itemId)}">${escape(title(tour.itemId) ?? `#${tour.itemId}`)}</td><td>${badge(tour.gleis)}</td>
 <td>${escape(tour.platform)}</td><td>${escape(formatBerlin(tour.assignedAt))}</td><td>${form({ event, id: tour.itemId, action: 'delete' }, 'Delete', `Delete the Gleis of tour ${tour.itemId}? ${regleisWarning}`)}</td></tr>`;
                 }
                 html += '</tbody></table></div>';

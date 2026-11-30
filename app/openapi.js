@@ -77,7 +77,7 @@ export const openapi = {
             },
             put: {
                 operationId: 'claimTracks', summary: 'Report an event\'s tour slots and get their Gleise (shares the per-client quota)', security: [{ bearer: [] }],
-                description: 'Same token rules as score submission. Send application/json, at most 16384 bytes. Unseen ids get a Gleis that never changes afterwards: the one without a departure at that time that has been idle longest, ties to Gleis 1. Known ids keep their Gleis; a changed startsAt is stored. Ids not listed are kept. Every scope has its own map, assigned by the same rule.',
+                description: 'Same token rules as score submission. Send application/json, at most 16384 bytes. Unseen ids get a Gleis that never changes afterwards: Gleis 1 unless a tour there departs less than 15 minutes before or after it, then Gleis 2 (with both taken: the one with fewer such neighbours, ties to Gleis 1). Known ids keep their Gleis; a changed startsAt is stored. Ids not listed are kept. Every scope has its own map, assigned by the same rule.',
                 requestBody: { required: true, content: json(tourList) },
                 responses: {
                     200: response('All Gleis assignments of the event', trackMap),
