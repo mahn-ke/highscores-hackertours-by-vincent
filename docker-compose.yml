@@ -20,6 +20,12 @@ services:
       - APP_BASE_URL=${APP_BASE_URL:-https://highscores.hackertours.by.vincent.mahn.ke}
       - ADMIN_ROLE_CLIENT=${ADMIN_ROLE_CLIENT:-realm-management}
       - ADMIN_ROLE=${ADMIN_ROLE:-manage-users}
+      # Hub badges on the departure boards: HUB_API_TOKEN (hub API token, read scope) and HUB_ASSEMBLY (the Hackertours
+      # assembly's UUID or slug) are repository secrets set by hand; without both the badges are off.
+      - HUB_API_TOKEN=${HUB_API_TOKEN:-}
+      - HUB_ASSEMBLY=${HUB_ASSEMBLY:-}
+      - HUB_API_URL=${HUB_API_URL:-https://api.events.ccc.de/congress/2026}
+      - HUB_MEDIA_ORIGIN=${HUB_MEDIA_ORIGIN:-https://usercontent.events.ccc.de}
     volumes:
       - scores:/data
     ports:

@@ -39,8 +39,9 @@ const trackMap = {
         event: submission.properties.course,
         tracks: { type: 'array', description: 'Sorted by startsAt, then id.', items: { ...track, required: ['id', 'startsAt', 'gleis'], properties: {
             ...track.properties, gleis: { type: 'integer', enum: [1, 2] },
-            badge: { type: 'string', maxLength: 256, description: 'Optional, not sent yet. The text of the tour\'s badge QR code: a CCC hub redeem link, https://events.ccc.de/congress/2026/hub/me/redeem_badge/<token>/.' },
-            badgeImage: { type: 'string', format: 'uri', maxLength: 256, description: 'Optional, not sent yet. An https URL of the badge\'s image (PNG or JPEG, square; the hub\'s are 256 to 512 pixels), shown next to the QR code. Only meaningful together with badge.' },
+            badge: { type: 'string', maxLength: 256, description: 'Optional, not sent by the service: the consoles fill it themselves. The text of the tour\'s badge QR code: a CCC hub redeem link, https://events.ccc.de/congress/2026/hub/me/redeem_badge/<token>/.' },
+            badgeId: { type: 'string', format: 'uuid', description: 'Optional (only while the service\'s hub badges are on). The CCC hub badge (UUID) of the tour; every date of a tour shares it. An admin\'s choice on /admin, else the assembly\'s badge whose name contains the tour\'s title from the shop. Left out when there is none or the shop or hub cannot be reached.' },
+            badgeImage: { type: 'string', format: 'uri', maxLength: 256, description: 'Optional, sent with badgeId when the hub has an image for that badge. An https URL of the badge\'s image (PNG or JPEG, square; the hub\'s are 256 to 512 pixels), shown next to the QR code.' },
         } } },
     },
 };
@@ -58,7 +59,7 @@ const storedScore = {
 
 export const openapi = {
     openapi: '3.0.3',
-    info: { title: 'Hackertours Racing Highscores API', version: '1.3.0', description: 'Shared public leaderboard for Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server), and the Gleis assignment of tour departures shown on the consoles\' departure boards. Data is kept apart per pretix shop and event (scope). Authenticated console submissions are client-reported, not cheat-proof. The HTML admin page at /admin (Keycloak login; scores and the Gleis overview) is not part of this API.' },
+    info: { title: 'Hackertours Racing Highscores API', version: '1.4.0', description: 'Shared public leaderboard for Nintendo 3DS, Xbox 360, Nintendo Switch and Game Boy Advance (through its link server), and the Gleis assignment of tour departures shown on the consoles\' departure boards. Data is kept apart per pretix shop and event (scope). Authenticated console submissions are client-reported, not cheat-proof. The HTML admin page at /admin (Keycloak login; scores, the Gleis overview and the tours\' hub badges) is not part of this API.' },
     servers: [{ url: '/' }],
     components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } }, schemas: { Score: score, Submission: submission, StoredScore: storedScore, TourList: tourList, TrackMap: trackMap } },
     paths: {

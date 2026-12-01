@@ -8,6 +8,7 @@ import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from './main.js';
 import { publicAddress, widgetUrl } from './admin.js';
+import { createHub, tourKey, tourTitle } from './hub.js';
 
 const issuer = 'https://keycloak.example/realms/test';
 const nowSeconds = 1792956000;
@@ -883,4 +884,230 @@ test('admin Gleise: public address and widget URL checks', () => {
     assert.throws(() => widgetUrl('shop.example/../org/event'), /no shop path/);
     assert.throws(() => widgetUrl('shop.example/org'), /no shop path/);
     assert.throws(() => widgetUrl('shop.example:443x/org/event'), /no valid host/);
+});
+
+// A fake CCC hub API (v2): the assembly by slug and its badges over two pages, with hostile names and image URLs.
+const hubToken = 'test-hub-token';
+const assemblyId = '0f7d0b92-1660-4734-bdc2-af95b62001b9';
+const hubBadges = {
+    alster: { id: '11111111-1111-4111-8111-111111111111', name: 'Alsterdampfer St. Georg', state: 'public', image: { url: 'https://usercontent.example/badges/alster.png', width: 256, height: 256 } },
+    alsterLong: { id: '22222222-2222-4222-8222-222222222222', name: 'Hackertours: Alsterdampfer St. Georg special', state: 'hidden', image: { url: 'https://usercontent.example/badges/special.png', width: 512, height: 512 } },
+    flora: { id: '33333333-3333-4333-8333-333333333333', name: 'Flora <script>alert(1)</script> & "quotes"', state: 'public', image: { url: 'javascript:alert(1)' } },
+    harbor: { id: '44444444-4444-4444-8444-444444444444', name: 'Women’s work in the harbor & <at> sea', state: 'public', image: { url: 'http://usercontent.example/badges/harbor.png' } },
+    elsewhere: { id: '55555555-5555-4555-8555-555555555555', name: 'Elsewhere', state: 'public', image: { url: 'https://elsewhere.example/e.png' } },
+    broken: { id: 'not-a-uuid', name: 'Broken', state: 'public', image: null },
+};
+async function fakeHub(t) {
+    const hub = { requests: [], authorizations: new Set(), down: false };
+    const pages = [[hubBadges.alster, hubBadges.alsterLong, hubBadges.flora], [hubBadges.harbor, hubBadges.elsewhere, hubBadges.broken]];
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://localhost');
+        hub.requests.push(url.pathname + url.search);
+        hub.authorizations.add(req.headers.authorization);
+        const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+        if (hub.down) return json(503, { errors: [] });
+        if (req.headers.authorization !== `Bearer ${hubToken}`) return json(401, { errors: [{ code: 'unauthenticated' }] });
+        if (url.pathname === '/congress/2026/assemblies/' && url.searchParams.get('slug') === 'hackertours') {
+            return json(200, { data: [{ id: assemblyId, slug: 'hackertours', name: 'Hackertours' }], pagination: { page: 1, page_size: 25, total: 1 } });
+        }
+        if (url.pathname === '/congress/2026/badges/' && url.searchParams.get('assemblyID') === assemblyId) {
+            const page = Number(url.searchParams.get('page'));
+            return json(200, { data: pages[page - 1] ?? [], pagination: { page, page_size: 3, total: 6 } });
+        }
+        json(404, {});
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    return Object.assign(hub, { apiUrl: `http://127.0.0.1:${server.address().port}/congress/2026` });
+}
+const hubApp = async (t, options = {}) => {
+    const hub = await fakeHub(t);
+    const clock = { now: nowSeconds * 1000 };
+    const widget = await fakeWidget(t);
+    const app = await adminApp(t, {
+        widgetTestOrigins: { 'shop.example': widget.origin }, now: () => clock.now,
+        hubApiUrl: hub.apiUrl, hubToken, hubAssembly: 'hackertours', hubMediaOrigin: 'https://usercontent.example', ...options,
+    });
+    const tracks = async () => Object.fromEntries((await (await fetch(`${app.base}/api/tracks/40c3ht?scope=${seriesScope}`)).json()).tracks
+        .map(({ id, badgeId, badgeImage }) => [id, [badgeId, badgeImage]]));
+    const submitBadge = (cookie, fields, headers = {}) => fetch(`${app.base}/admin/badges`, {
+        method: 'POST', redirect: 'manual', body: new URLSearchParams(fields),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: app.base, ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    });
+    return { ...app, hub, clock, widget, tracks, submitBadge };
+};
+const seriesTours = [{ id: 7001, startsAt: wallClock(1, 16, 30) }, { id: 7002, startsAt: wallClock(1, 16, 30) },
+    { id: 7003, startsAt: wallClock(2, 10) }, { id: 7999, startsAt: wallClock(1, 12) }];
+
+test('hub badges: tour keys follow the consoles\' title rules, and only https image URLs are kept', () => {
+    for (const [name, title] of [
+        ['Alsterdampfer St. Georg: Tag 1, 16:30 (Deutsch)', 'Alsterdampfer St. Georg'],
+        ['Alster Steamer St. Georg: Day 1, 16:30 (English)', 'Alster Steamer St. Georg'],
+        ['Alsterdampfer St. Georg (Deutsch)', 'Alsterdampfer St. Georg'],
+        ['Day 1: 14:15 – DESY (English)', 'DESY'],
+        ['Day 1: 14:30 – Senderkombinat', 'Senderkombinat'],
+        ['  Chaos (Computer) Club  ', 'Chaos (Computer) Club'],
+    ]) assert.equal(tourTitle(name), title, name);
+    assert.equal(tourKey('Flora: Tag 2, 10:00 (Deutsch)'), 'flora');
+    const hub = createHub({ apiUrl: 'https://api.example/congress/2026', token: 'x', assembly: 'y' });
+    assert.equal(hub.imageUrl('https://cdn.example/a.png'), 'https://cdn.example/a.png');
+    assert.equal(hub.imageUrl('/media/a.png'), 'https://api.example/media/a.png');
+    for (const bad of ['http://cdn.example/a.png', 'javascript:alert(1)', 'data:image/png;base64,AA', 'https://user:pw@cdn.example/a.png',
+        `https://cdn.example/${'a'.repeat(260)}`, 42, null]) assert.equal(hub.imageUrl(bad), undefined, String(bad));
+    assert.equal(createHub({ token: 'x' }).enabled, false);
+    assert.equal(createHub({ assembly: 'y' }).enabled, false);
+});
+
+test('hub badges: off without HUB_API_TOKEN and HUB_ASSEMBLY', async t => {
+    const app = await gleisApp(t);
+    await app.putTracks(seriesScope, seriesTours);
+    assert.ok((await (await fetch(`${app.base}/api/tracks/40c3ht?scope=${seriesScope}`)).json()).tracks.every(row => Object.keys(row).length === 3));
+    const cookie = await app.session(adminUser);
+    const html = await gleisPage(app, cookie, seriesScope);
+    assert.match(html, /<h2 id="badges">Badges<\/h2><div class="alert alert-secondary" role="status">Hub badges are off: set HUB_API_TOKEN and HUB_ASSEMBLY/);
+    assert.doesNotMatch(html, /action="\/admin\/badges"/);
+    const response = await fetch(`${app.base}/admin/badges`, {
+        method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: app.base, Cookie: cookie },
+        body: new URLSearchParams({ csrf: app.csrfOf(html), scope: seriesScope, event: '40c3ht', tour: 'flora', badge: 'none' }),
+    });
+    assert.equal(response.status, 409);
+});
+
+test('hub badges: listed once per 5 minutes and matched by name into the tracks map', async t => {
+    const app = await hubApp(t);
+    const put = await app.putTracks(seriesScope, seriesTours);
+    const { alster, flora, harbor } = hubBadges;
+    // 7001 matches the shortest name containing its title; Flora's javascript: image and the harbor's http image are
+    // dropped; 7999 has no title in the shop and so no badge.
+    const expected = { 7001: [alster.id, alster.image.url], 7002: [harbor.id, undefined], 7003: [flora.id, undefined], 7999: [undefined, undefined] };
+    assert.deepEqual(Object.fromEntries(put.tracks.map(({ id, badgeId, badgeImage }) => [id, [badgeId, badgeImage]])), expected);
+    assert.deepEqual(Object.keys(put.tracks.find(row => row.id === 7001)), ['id', 'startsAt', 'gleis', 'badgeId', 'badgeImage']);
+    assert.ok(!put.tracks.some(row => 'badge' in row), 'the QR text stays the consoles\' job');
+    assert.deepEqual(await app.tracks(), expected);
+    assert.deepEqual(app.hub.requests, [
+        '/congress/2026/assemblies/?slug=hackertours',
+        `/congress/2026/badges/?assemblyID=${assemblyId}&pageSize=100&page=1&sortBy=name`,
+        `/congress/2026/badges/?assemblyID=${assemblyId}&pageSize=100&page=2&sortBy=name`,
+    ]);
+    assert.deepEqual([...app.hub.authorizations], [`Bearer ${hubToken}`]);
+    // Cached for 5 minutes; the assembly id is kept for good.
+    app.clock.now += 299000;
+    await app.tracks();
+    assert.equal(app.hub.requests.length, 3);
+    app.clock.now += 2000;
+    assert.deepEqual(await app.tracks(), expected);
+    assert.deepEqual(app.hub.requests.slice(3).map(path => path.split('?')[0]), ['/congress/2026/badges/', '/congress/2026/badges/']);
+    // Other scopes without titles get no badges; the legacy scope names no shop.
+    await app.putTracks(undefined, [{ id: 7001, startsAt: wallClock(1, 9) }]);
+    assert.deepEqual(Object.keys((await (await fetch(`${app.base}/api/tracks/40c3ht`)).json()).tracks[0]), ['id', 'startsAt', 'gleis']);
+});
+
+test('hub badges: the admin section saves on change, with the CSRF token, for admins only', async t => {
+    const app = await hubApp(t);
+    await app.putTracks(seriesScope, seriesTours);
+    const cookie = await app.session(adminUser);
+    const html = await gleisPage(app, cookie, seriesScope);
+    const csrf = app.csrfOf(html);
+    const nonce = /<style nonce="([^"]+)">/.exec(html)[1];
+    const response = await app.page(cookie, `?${new URLSearchParams({ server: 'shop.example', event: 'hackertours/40c3ht', view: 'gleise' })}`);
+    assert.match(response.headers.get('content-security-policy'), new RegExp(`^default-src 'none'; img-src data: https://usercontent\\.example; style-src 'nonce-[^']+' `));
+    assert.equal(response.headers.get('referrer-policy'), 'same-origin');
+    assert.match(html, /5 badges of the assembly from the CCC hub \(cached for 5 minutes\)/);
+    const rows = [...html.matchAll(/<tr><td><code>([^<]+)<\/code><\/td><td>([^<]+)<\/td>\s*<td><form [^>]*action="\/admin\/badges"[^>]*>(.*?)<\/form><\/td><td>(.*?)<\/td><\/tr>/gs)];
+    assert.deepEqual(rows.map(row => [row[1], row[2]]), [
+        ['40c3ht', 'Alsterdampfer St. Georg'], ['40c3ht', 'Flora'], ['40c3ht', 'Women’s work in the harbor &#38; &#60;at&#62; sea'],
+    ]);
+    const [alsterRow, floraRow, harborRow] = rows;
+    assert.match(alsterRow[3], /<input type="hidden" name="tour" value="alsterdampfer st. georg">/);
+    assert.match(alsterRow[3], new RegExp(`<input type="hidden" name="csrf" value="${csrf}">`));
+    assert.match(alsterRow[3], /<select name="badge" class="form-select form-select-sm badge-select" data-autosubmit aria-label="Badge of Alsterdampfer St. Georg">/);
+    assert.match(alsterRow[3], /<option value="auto" selected>Name match: Alsterdampfer St. Georg<\/option><option value="none">None<\/option>/);
+    assert.match(alsterRow[3], /<option value="22222222-2222-4222-8222-222222222222">Hackertours: Alsterdampfer St. Georg special \(hidden\)<\/option>/);
+    assert.match(alsterRow[3], /<button class="btn btn-sm btn-primary" data-nojs>Save<\/button>/);
+    assert.match(alsterRow[4], /^<img src="https:\/\/usercontent\.example\/badges\/alster\.png" alt="Alsterdampfer St\. Georg" width="64" height="64"/);
+    // Hub values are escaped everywhere; the dropped image shows none.
+    assert.match(floraRow[3], /Name match: Flora &#60;script&#62;alert\(1\)&#60;\/script&#62; &#38; &#34;quotes&#34;<\/option>/);
+    assert.doesNotMatch(html, /<script>alert|javascript:|http:\/\/usercontent/);
+    assert.match(floraRow[4], /^<span class="text-body-secondary">–<\/span>$/);
+    assert.match(harborRow[3], /Name match: Women’s work in the harbor &#38; &#60;at&#62; sea</);
+    assert.match(html, new RegExp(`<script nonce="${nonce}">[^<]*select\\[data-autosubmit\\][^<]*requestSubmit[^<]*\\[data-nojs\\][^<]*b\\.hidden = true`));
+    // Anonymous users and non-admins can neither see nor change badges.
+    const choose = { scope: seriesScope, event: '40c3ht', tour: 'alsterdampfer st. georg', badge: hubBadges.alsterLong.id };
+    const anonymous = await (await app.page(undefined, '?view=gleise')).text();
+    assert.doesNotMatch(anonymous, /Alsterdampfer|admin\/badges/);
+    assert.equal((await app.submitBadge(undefined, { ...choose, csrf })).status, 401);
+    const plain = await app.session(plainUser);
+    const denied = await app.page(plain, '?view=gleise');
+    assert.equal(denied.status, 403);
+    assert.equal((await app.submitBadge(plain, { ...choose, csrf: app.csrfOf(await denied.text()) })).status, 403);
+    // The CSRF token and the same-origin check.
+    for (const [fields, headers] of [[choose, {}], [{ ...choose, csrf: 'guess' }, {}], [{ ...choose, csrf }, { Origin: 'https://evil.example' }],
+        [{ ...choose, csrf }, { 'Sec-Fetch-Site': 'cross-site' }]]) {
+        assert.equal((await app.submitBadge(cookie, fields, headers)).status, 403, JSON.stringify([fields, headers]));
+    }
+    for (const fields of [{ ...choose, badge: 'nope' }, { ...choose, tour: '' }, { ...choose, tour: 'Upper Case' }, { ...choose, event: '../x' },
+        { ...choose, scope: 'Not A Scope' }, { ...choose, tour: 'x'.repeat(201) }]) {
+        assert.equal((await app.submitBadge(cookie, { ...fields, csrf })).status, 400, JSON.stringify(fields));
+    }
+    assert.equal((await app.submitBadge(cookie, { ...choose, event: 'unknown', csrf })).status, 404);
+    assert.equal((await app.tracks())[7001][0], hubBadges.alster.id);
+    // An admin's choice overrides the name match for every date of the tour; "none" removes the badge; "auto" resets.
+    const saved = await app.submitBadge(cookie, { ...choose, csrf });
+    assert.equal(saved.status, 303);
+    assert.equal(saved.headers.get('location'), '/admin?server=shop.example&event=hackertours%2F40c3ht&view=gleise&done=badge-saved#badges');
+    assert.deepEqual((await app.tracks())[7001], [hubBadges.alsterLong.id, hubBadges.alsterLong.image.url]);
+    const after = await (await app.page(cookie, saved.headers.get('location').slice('/admin'.length).replace(/#.*/, ''))).text();
+    assert.match(after, /Badge saved\./);
+    assert.match(after, /<option value="auto">Name match: Alsterdampfer St. Georg<\/option><option value="none">None<\/option>/);
+    assert.match(after, /<option value="22222222-2222-4222-8222-222222222222" selected>/);
+    assert.match(after, /<img src="https:\/\/usercontent\.example\/badges\/special\.png"/);
+    assert.equal((await app.submitBadge(cookie, { ...choose, tour: 'flora', badge: 'none', csrf })).status, 303);
+    assert.deepEqual((await app.tracks())[7003], [undefined, undefined]);
+    assert.match(await gleisPage(app, cookie, seriesScope), /<option value="none" selected>None<\/option>/);
+    assert.equal((await app.submitBadge(cookie, { ...choose, badge: 'auto', csrf })).status, 303);
+    assert.equal((await app.submitBadge(cookie, { ...choose, tour: 'flora', badge: 'auto', csrf })).status, 303);
+    assert.deepEqual(await app.tracks(), { 7001: [hubBadges.alster.id, hubBadges.alster.image.url], 7002: [hubBadges.harbor.id, undefined],
+        7003: [hubBadges.flora.id, undefined], 7999: [undefined, undefined] });
+    // A badge on another host is passed to the consoles but not rendered (the CSP allows only the hub's media host).
+    assert.equal((await app.submitBadge(cookie, { ...choose, badge: hubBadges.elsewhere.id, csrf })).status, 303);
+    assert.deepEqual((await app.tracks())[7001], [hubBadges.elsewhere.id, 'https://elsewhere.example/e.png']);
+    assert.match(await gleisPage(app, cookie, seriesScope), /image on elsewhere\.example, not shown/);
+});
+
+test('hub badges: a hub that is down leaves the badges out, keeps the last list and never logs the token', async t => {
+    const warnings = [];
+    const warn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    t.after(() => { console.warn = warn; });
+    const app = await hubApp(t);
+    app.hub.down = true;
+    await app.putTracks(seriesScope, seriesTours);
+    assert.deepEqual(await app.tracks(), { 7001: [undefined, undefined], 7002: [undefined, undefined], 7003: [undefined, undefined], 7999: [undefined, undefined] });
+    const cookie = await app.session(adminUser);
+    const html = await gleisPage(app, cookie, seriesScope);
+    assert.match(html, /Hub badges unavailable \(the hub answered HTTP 503\)\./);
+    assert.match(html, /<option value="auto" selected>Name match: none<\/option>/);
+    // An admin's choice still names the badge id while the hub is down.
+    assert.equal((await app.submitBadge(cookie, { csrf: app.csrfOf(html), scope: seriesScope, event: '40c3ht', tour: 'flora', badge: hubBadges.flora.id })).status, 303);
+    assert.deepEqual((await app.tracks())[7003], [hubBadges.flora.id, undefined]);
+    assert.match(await gleisPage(app, cookie, seriesScope), new RegExp(`<option value="${hubBadges.flora.id}" selected>Unknown badge ${hubBadges.flora.id}</option>`));
+    // Back up after the 1-minute failure cache; a later outage keeps the last good list.
+    app.hub.down = false;
+    app.clock.now += 61000;
+    assert.deepEqual((await app.tracks())[7001], [hubBadges.alster.id, hubBadges.alster.image.url]);
+    app.hub.down = true;
+    app.clock.now += 301000;
+    assert.deepEqual((await app.tracks())[7001], [hubBadges.alster.id, hubBadges.alster.image.url]);
+    assert.match(await gleisPage(app, cookie, seriesScope), /Hub badges unavailable \(the hub answered HTTP 503\); showing the last list\./);
+    // An unreachable hub and a wrong token fail the same way.
+    const unreachable = await hubApp(t, { hubApiUrl: 'http://127.0.0.1:1/congress/2026' });
+    await unreachable.putTracks(seriesScope, seriesTours);
+    assert.deepEqual((await unreachable.tracks())[7001], [undefined, undefined]);
+    const wrong = await hubApp(t, { hubToken: 'wrong-token' });
+    await wrong.putTracks(seriesScope, seriesTours);
+    assert.deepEqual((await wrong.tracks())[7001], [undefined, undefined]);
+    assert.ok(warnings.some(line => /the hub is unreachable/.test(line)));
+    assert.ok(warnings.some(line => /HTTP 401/.test(line)));
+    assert.ok(!warnings.some(line => line.includes(hubToken) || line.includes('wrong-token')), 'no token in the log');
 });

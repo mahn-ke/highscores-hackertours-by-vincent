@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { openapi } from './openapi.js';
-import { createAdmin } from './admin.js';
+import { createAdmin, createTitleLookup } from './admin.js';
+import { createHub, defaultHubApiUrl, defaultHubMediaOrigin, resolveBadge, tourKey } from './hub.js';
 
 const coursePattern = /^[a-z0-9_-]{1,31}$/;
 // A pretix shop + event: <host>[:<port>][<path prefix>]/<organizer>/<event>. Requests without one use the legacy scope ''.
@@ -40,6 +41,12 @@ export function createApp({
     // origins that stand in for shop hosts ({ 'shop.example': 'http://127.0.0.1:8080' }) and skip the public-host checks.
     widgetResolver,
     widgetTestOrigins = {},
+    // CCC hub badges (optional): the API base, a read token and the Hackertours assembly (id or slug). Without the token
+    // and the assembly the badge features are off. hubMediaOrigin is the host of the hub's images (the admin page's CSP).
+    hubApiUrl = process.env.HUB_API_URL || defaultHubApiUrl,
+    hubToken = process.env.HUB_API_TOKEN,
+    hubAssembly = process.env.HUB_ASSEMBLY,
+    hubMediaOrigin = process.env.HUB_MEDIA_ORIGIN || defaultHubMediaOrigin,
     now = () => Date.now(),
     rateLimit = 60,
 } = {}) {
@@ -64,9 +71,15 @@ export function createApp({
     const byId = db.prepare('SELECT id, scope, course, name, ms, platform, achievedAt, submittedAt FROM scores WHERE id = ?');
     const ranking = db.prepare('SELECT name, ms, platform, achievedAt, submittedAt FROM scores WHERE scope = ? AND course = ? ORDER BY ms, achievedAt, id LIMIT ?');
     const courses = db.prepare('SELECT course, COUNT(*) AS count, MIN(ms) AS bestMs FROM scores WHERE scope = ? GROUP BY course ORDER BY course');
+    const knownScope = db.prepare('SELECT 1 AS known FROM scores WHERE scope = ? UNION ALL SELECT 1 FROM tracks WHERE scope = ? LIMIT 1');
+    const titlesOf = createTitleLookup({
+        now, knownScope: scope => Boolean(knownScope.get(scope, scope)), resolver: widgetResolver, testOrigins: widgetTestOrigins,
+    });
+    const hub = createHub({ apiUrl: hubApiUrl, token: hubToken, assembly: hubAssembly, mediaOrigin: hubMediaOrigin, now });
+    if (!hub.enabled && (hubToken || hubAssembly)) console.warn('Hub badges disabled: HUB_API_TOKEN and HUB_ASSEMBLY are both required');
     const admin = createAdmin({
         db, now, issuer: oidcIssuer, clientId: oidcClientId, clientSecret: oidcClientSecret, sessionSecret,
-        baseUrl: appBaseUrl, roleClient: adminRoleClient, role: adminRole, validScope, widgetResolver, widgetTestOrigins,
+        baseUrl: appBaseUrl, roleClient: adminRoleClient, role: adminRole, validScope, titlesOf, hub,
     });
     const buckets = new Map();
     const send = (res, status, value, headers = {}) => {
@@ -128,7 +141,24 @@ export function createApp({
         return body.tours;
     };
     const trackRows = db.prepare('SELECT itemId AS id, startsAt, gleis FROM tracks WHERE scope = ? AND event = ? ORDER BY startsAt, itemId');
-    const trackMap = (scope, event) => ({ event, tracks: trackRows.all(scope, event) });
+    const badgeRows = db.prepare('SELECT tourKey, badgeId FROM badges WHERE scope = ? AND event = ?');
+    // With the hub on, each track gains its tour's badgeId and badgeImage (an admin's choice, else the name match of
+    // the shop's tour title). A failing shop or hub only leaves them out.
+    const trackMap = async (scope, event) => {
+        const tracks = trackRows.all(scope, event);
+        if (!hub.enabled || !tracks.length) return { event, tracks };
+        const [lookup, list] = await Promise.all([titlesOf(scope), hub.badges()]);
+        const overrides = new Map(badgeRows.all(scope, event).map(row => [row.tourKey, row.badgeId]));
+        for (const track of tracks) {
+            const title = lookup.titles.get(track.id);
+            if (title === undefined) continue;
+            const { id, badge } = resolveBadge(tourKey(title), overrides, list.badges);
+            if (!id) continue;
+            track.badgeId = id;
+            if (badge?.image) track.badgeImage = badge.image;
+        }
+        return { event, tracks };
+    };
     const moveTrack = db.prepare('UPDATE tracks SET startsAt = ? WHERE scope = ? AND event = ? AND itemId = ?');
     const insertTrack = db.prepare('INSERT INTO tracks (scope, event, itemId, startsAt, gleis, platform, assignedAt) VALUES (?, ?, ?, ?, ?, ?, ?)');
     // Assigned Gleise never change. Each unseen tour goes to Gleis 1 unless Gleis 1 is occupied: a tour there departs
@@ -200,7 +230,7 @@ export function createApp({
             if (tracksEvent !== undefined && req.method === 'GET') {
                 if (!coursePattern.test(tracksEvent)) return send(res, 400, { error: 'Invalid event' });
                 if (tracksScope === undefined) return send(res, 400, { error: 'Invalid scope' });
-                return send(res, 200, trackMap(tracksScope, tracksEvent));
+                return send(res, 200, await trackMap(tracksScope, tracksEvent));
             }
             const isTracks = tracksEvent !== undefined && req.method === 'PUT';
             if (!isTracks && (req.method !== 'POST' || url.pathname !== '/api/scores')) return send(res, 404, { error: 'Not found' });
@@ -214,7 +244,7 @@ export function createApp({
                 const tours = validTours(body);
                 if (!tours) return send(res, 400, { error: 'Invalid tours' });
                 assignTracks(tracksScope, tracksEvent, tours, platform);
-                return send(res, 200, trackMap(tracksScope, tracksEvent));
+                return send(res, 200, await trackMap(tracksScope, tracksEvent));
             }
             const fields = ['id', 'course', 'name', 'ms', 'achievedAt'];
             if (!body || Array.isArray(body) || typeof body !== 'object' ||
@@ -277,6 +307,11 @@ function migrate(db) {
                 DROP TABLE tracks;
                 ALTER TABLE tracks_scoped RENAME TO tracks`);
         }
+        // An admin's badge choice per tour (every date of a tour shares its key, see hub.js tourKey); '' means none.
+        db.exec(`CREATE TABLE IF NOT EXISTS badges (
+            scope TEXT NOT NULL DEFAULT '', event TEXT NOT NULL, tourKey TEXT NOT NULL, badgeId TEXT NOT NULL,
+            changedAt INTEGER NOT NULL, PRIMARY KEY (scope, event, tourKey)
+        )`);
         db.exec('COMMIT');
     } catch (error) {
         db.exec('ROLLBACK');

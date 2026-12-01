@@ -88,11 +88,13 @@ Consoles PUT the tour slots they read from pretix (`event` is the pretix event s
 wall-clock seconds (no time zone), 1577836800–4102444800. At most 300 tours and 16384 bytes. GET and PUT both
 return `{"event":"40c3ht","tracks":[{"id":123,"startsAt":1798462200,"gleis":1}]}` sorted by `startsAt`, then id.
 
-A track may later also carry two optional strings, which the service does not send yet (the consoles show demo
-stand-ins until it does): `badge`, the text of the tour's CCC hub badge QR code (a redeem link
-`https://events.ccc.de/congress/2026/hub/me/redeem_badge/<token>/`), and `badgeImage`, an https URL of that badge's
-image (PNG or JPEG, square; the hub API's `image.url` of the badge, 256–512 px), which the boards show with the QR while
-the tour departs. Clients must ignore fields they don't know.
+With [hub badges](#hub-badges) on, a track also carries the tour's CCC hub badge: `badgeId` (the badge's UUID) and,
+when the hub has an image for it, `badgeImage` (an https URL of at most 256 bytes; PNG or JPEG, square, 256–512 px),
+which the boards show with the QR while the tour departs:
+`{"id":7001,"startsAt":1798462200,"gleis":1,"badgeId":"0f7d0b92-…","badgeImage":"https://usercontent.events.ccc.de/…"}`.
+Both are left out when the tour has no badge or the shop or hub can't be reached. `badge`, the text of the QR code (a
+redeem link `https://events.ccc.de/congress/2026/hub/me/redeem_badge/<token>/`), stays defined but is filled by the
+consoles, not the service. Clients must ignore fields they don't know (the 3DS and Switch parsers do).
 
 An unseen id gets a Gleis that **never changes** afterwards, so a departure that is on a board stays there
 (unless an admin deletes the assignment on the [admin page](#admin-page); the id is then unseen again).
@@ -115,7 +117,8 @@ button, other logged-in users "Not authorised"; neither sees any data.
 
 The page is server-rendered HTML styled with [halfmoon](https://www.gethalfmoon.com) 2.0.2 from jsDelivr (pinned with Subresource
 Integrity); a nonce'd script follows the system's light or dark mode. Its `Content-Security-Policy` is `default-src 'none'` and allows
-exactly that stylesheet, `data:` images (halfmoon's select arrows) and the nonce'd inline style and script.
+exactly that stylesheet, `data:` images (halfmoon's select arrows), with hub badges on also images from the hub's
+media host (`HUB_MEDIA_ORIGIN`), and the nonce'd inline style and script. `Referrer-Policy` is `same-origin`.
 
 | Path | Purpose |
 | --- | --- |
@@ -125,6 +128,7 @@ exactly that stylesheet, `data:` images (halfmoon's select arrows) and the nonce
 | POST `/admin/logout` | Ends the session (local only; the Keycloak session stays) |
 | POST `/admin/scores` | Edit (`action=update`, `name`, `time`) or delete (`action=delete`) a score by `id` |
 | POST `/admin/tracks` | Delete one tour's Gleis (`action=delete`, `scope`, `event`, `id`) or a whole map (`action=delete-map`) |
+| POST `/admin/badges` | Set a tour's hub badge (`scope`, `event`, `tour` key, `badge`: a badge UUID, `none` or `auto` for the name match) |
 
 Admins pick the server (the host part of the scope, or "legacy (no scope)") and one of its events
 (`organizer/event`); the page then shows one table per course of that scope with rank, name, time, platform, achieved
@@ -147,6 +151,24 @@ and every resolved address must be public (no loopback, private, link-local, CGN
 also as IPv4-mapped IPv6); the connection uses exactly the checked addresses, follows no redirects and is limited to
 5 seconds and 1 MiB. Legacy scopes, local shops (e.g. `127.0.0.1:8345/…`) and failed lookups show ids only, with the
 reason in a note.
+
+### Hub badges
+
+With `HUB_API_TOKEN` and `HUB_ASSEMBLY` set, every tour on the boards gets a [CCC hub](https://api.events.ccc.de/congress/2026/docs)
+badge. There is one badge per tour, not per date. The service reads the assembly's badges from the hub API v2
+(`GET /assemblies/?slug=` once when `HUB_ASSEMBLY` is a slug, then `GET /badges/?assemblyID=…&pageSize=100&page=…`, at most
+10 pages) with `Authorization: Bearer HUB_API_TOKEN`, follows no redirects, and caches the list for 5 minutes (a failure for
+1 minute, keeping the last good list). Only badges with a UUID and a name are kept, and only https image URLs (a relative
+one is resolved against `HUB_API_URL`). Logs name only the HTTP status, never the token.
+
+A tour's key is its shop title as the consoles show it, lowercased: without the language "(Deutsch)", the series
+date's ": Tag 1, 16:30" and a single event's "Day 1: 14:15 –" prefix. By default a tour gets the badge whose name
+contains that key (of several, the shortest name). The **Badges** section at the end of the Gleise tab lists each
+Gleis map's tours (event, tour name) with a dropdown of all badges: "Name match: …" (the default), "None" or any
+badge. A change saves at once (a nonce'd script submits the form; without JavaScript a Save button does) and is
+stored per scope, Gleis map and tour key, so it applies to every date of the tour. The badge's image is shown when it is
+on `HUB_MEDIA_ORIGIN`; hub names and URLs are escaped. Without the hub variables the section says that badges are off,
+and the Gleis maps carry no badge fields.
 
 The login state and the session are encrypted cookies (A256GCM, key derived from `SESSION_SECRET`), `HttpOnly`,
 `SameSite=Lax`, and `Secure` with the `__Host-` prefix when `APP_BASE_URL` is https. Sessions last 4 hours; the admin
@@ -211,9 +233,13 @@ Keycloak and replaced on that platform's consoles.
 | APP_BASE_URL | Admin page: public base URL; compose defaults to `https://highscores.hackertours.by.vincent.mahn.ke` |
 | ADMIN_ROLE_CLIENT | `realm-management`: client whose role makes a user an admin |
 | ADMIN_ROLE | `manage-users`: that role |
+| HUB_API_TOKEN | Hub badges: a personal hub API token with the `read` scope (repository secret, set by hand; valid 180 days) |
+| HUB_ASSEMBLY | Hub badges: the Hackertours assembly's UUID or slug |
+| HUB_API_URL | `https://api.events.ccc.de/congress/2026`: the hub API v2 base |
+| HUB_MEDIA_ORIGIN | `https://usercontent.events.ccc.de`: the hub's image host, allowed in the admin page's CSP |
 
 Without `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET`, `APP_BASE_URL` and a `SESSION_SECRET` of 32+ characters `/admin`
-answers 503; the API is unaffected.
+answers 503; the API is unaffected. Without `HUB_API_TOKEN` and `HUB_ASSEMBLY` the hub badges are off.
 
 Compose publishes host port **3021** (3020 is already used by Multiworld), and stores SQLite in named volume `scores`.
 The process runs as the unprivileged `node` user. SQLite WAL mode preserves
@@ -237,8 +263,8 @@ docker build --target test .
 ```
 
 Tests use locally generated RSA keys and an injected local JWKS; the admin login runs against a fake OIDC provider
-on loopback, and the title lookup against a fake pretix widget on loopback (a test-only origin override) and an
-injected DNS resolver. No Keycloak or network service is contacted. Persistence fixtures are project-relative and
+on loopback, the title lookup against a fake pretix widget on loopback (a test-only origin override) and an
+injected DNS resolver, and the hub badges against a fake hub API on loopback. No Keycloak or network service is contacted. Persistence fixtures are project-relative and
 removed after testing.
 
 The repository, DNS/proxy setup, deployment and volume backup workflows,
@@ -247,7 +273,8 @@ They are intentionally not duplicated here. Applying its infrastructure PR also
 sets repository Actions secrets `OAUTH_URL`, `OAUTH_CONSOLE_3DS_CLIENT_ID/SECRET`,
 `OAUTH_CONSOLE_XBOX_CLIENT_ID/SECRET` and `OAUTH_CONSOLE_SWITCH_CLIENT_ID/SECRET`. Compose passes **only the console
 IDs and issuer** into this service. The admin page's `oauth_clients` entry adds `OAUTH_CLIENT_ID`,
-`OAUTH_CLIENT_SECRET` (and `OAUTH_NAME`, `OAUTH_URL`); `SESSION_SECRET` must be added as a repository secret by hand. Actions secrets cannot be read back; after apply,
+`OAUTH_CLIENT_SECRET` (and `OAUTH_NAME`, `OAUTH_URL`); `SESSION_SECRET`, `HUB_API_TOKEN` and `HUB_ASSEMBLY` must be added as
+repository secrets by hand (`~/ghorg/mahn-ke/set-github-secrets.sh mahn-ke/highscores-hackertours-by-vincent HUB_API_TOKEN -`). Actions secrets cannot be read back; after apply,
 retrieve the matching secrets securely from the sensitive Terraform output:
 
 ```sh

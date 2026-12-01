@@ -1,13 +1,14 @@
 // The admin page at /admin: OIDC authorization-code login (PKCE, state, nonce) against Keycloak with a confidential
 // client, then an encrypted session cookie. Only users whose access token carries the configured client role (by
-// default realm-management/manage-users) see or change scores and Gleis maps; everyone else gets a login button or
-// "not authorised".
+// default realm-management/manage-users) see or change scores, Gleis maps and the tours' hub badges; everyone else gets
+// a login button or "not authorised".
 import { createHash, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { createRemoteJWKSet, EncryptJWT, jwtDecrypt, jwtVerify } from 'jose';
+import { resolveBadge, tourKey, tourTitle, validBadgeId, validTourKey } from './hub.js';
 
 const sessionSeconds = 4 * 3600;
 const flowSeconds = 600;
@@ -209,8 +210,8 @@ export const wallClockDay = seconds => utcDay.format(new Date(seconds * 1000));
 export const wallClockTime = seconds => new Date(seconds * 1000).toISOString().slice(11, 16);
 
 export function createAdmin({
-    db, now, issuer, clientId, clientSecret, sessionSecret, baseUrl, roleClient, role, validScope,
-    widgetResolver, widgetTestOrigins,
+    db, now, issuer, clientId, clientSecret, sessionSecret, baseUrl, roleClient, role, validScope, titlesOf,
+    hub = { enabled: false },
 }) {
     const configured = Boolean(clientId && clientSecret && sessionSecret && sessionSecret.length >= 32 && baseUrl && roleClient && role);
     if (!configured && (clientId || clientSecret || sessionSecret || baseUrl)) {
@@ -258,8 +259,8 @@ export function createAdmin({
         res.writeHead(status, {
             'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
-            // img-src data: is for the select arrows that halfmoon draws as SVG data URLs.
-            'Content-Security-Policy': `default-src 'none'; img-src data:; style-src 'nonce-${nonce}' ${halfmoon.href}; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+            // img-src data: is for the select arrows that halfmoon draws as SVG data URLs; the hub's media host for badges.
+            'Content-Security-Policy': `default-src 'none'; img-src data:${hub.enabled ? ` ${hub.mediaOrigin}` : ''}; style-src 'nonce-${nonce}' ${halfmoon.href}; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
             ...headers,
         });
         const user = session ? `<div class="d-flex align-items-center gap-2"><span class="navbar-text">${escape(session.name)}</span>${logoutForm(session)}</div>` : '';
@@ -273,6 +274,7 @@ td input.form-control{width:6.5em}td.n input.form-control{width:4em}td form{disp
 .table td,.table th{white-space:nowrap}
 .gleis{min-width:4.5em}.narrow{max-width:420px;margin-top:10vh}
 .board{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:12px;margin-bottom:16px}
+.badge-select{min-width:14em;max-width:28em}.badge-image{object-fit:cover}
 .board h4{font-size:1rem;margin:0}.board time{font-weight:700;margin-right:8px;font-variant-numeric:tabular-nums}
 </style></head><body><nav class="navbar bg-body-tertiary border-bottom mb-3"><div class="container-xl flex-wrap gap-2">
 <span class="navbar-brand">Hackertours highscores</span>${user}</div></nav>
@@ -307,13 +309,14 @@ td input.form-control{width:6.5em}td.n input.form-control{width:4em}td form{disp
     };
 
     const scopes = db.prepare('SELECT scope FROM scores UNION SELECT scope FROM tracks ORDER BY scope');
-    const knownScope = db.prepare('SELECT 1 AS known FROM scores WHERE scope = ? UNION ALL SELECT 1 FROM tracks WHERE scope = ? LIMIT 1');
     const tracksOf = db.prepare('SELECT event, itemId, startsAt, gleis, platform, assignedAt FROM tracks WHERE scope = ? ORDER BY event, startsAt, gleis, itemId');
     const removeTrack = db.prepare('DELETE FROM tracks WHERE scope = ? AND event = ? AND itemId = ?');
     const removeMap = db.prepare('DELETE FROM tracks WHERE scope = ? AND event = ?');
-    const titlesOf = createTitleLookup({
-        now, knownScope: scope => Boolean(knownScope.get(scope, scope)), resolver: widgetResolver, testOrigins: widgetTestOrigins,
-    });
+    const badgesOf = db.prepare('SELECT event, tourKey, badgeId FROM badges WHERE scope = ? ORDER BY event, tourKey');
+    const mapExists = db.prepare('SELECT 1 AS known FROM tracks WHERE scope = ? AND event = ? LIMIT 1');
+    const saveBadge = db.prepare(`INSERT INTO badges (scope, event, tourKey, badgeId, changedAt) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (scope, event, tourKey) DO UPDATE SET badgeId = excluded.badgeId, changedAt = excluded.changedAt`);
+    const clearBadge = db.prepare('DELETE FROM badges WHERE scope = ? AND event = ? AND tourKey = ?');
     const rowsOf = db.prepare('SELECT id, course, name, ms, platform, achievedAt, submittedAt FROM scores WHERE scope = ? ORDER BY course, ms, achievedAt, id');
     const scopeOf = db.prepare('SELECT scope FROM scores WHERE id = ?');
     const update = db.prepare('UPDATE scores SET name = ?, ms = ? WHERE id = ?');
@@ -392,7 +395,54 @@ td input.form-control{width:6.5em}td.n input.form-control{width:4em}td form{disp
                 html += '</tbody></table></div>';
             }
         }
-        return html;
+        return html + await badgeSection(scope, session, maps, lookup);
+    };
+    // One row per tour (distinct titles of each Gleis map, plus tours that only have an admin's choice): the badge it
+    // gets (a dropdown that saves on change) and the badge's image. Every hub value is escaped; images are rendered
+    // only from the hub's media host, which the CSP allows.
+    const badgeSection = async (scope, session, maps, lookup) => {
+        let html = '<h2 id="badges">Badges</h2>';
+        if (!hub.enabled) {
+            return `${html}<div class="alert alert-secondary" role="status">Hub badges are off: set HUB_API_TOKEN and HUB_ASSEMBLY to map tours to CCC hub badges.</div>`;
+        }
+        const list = await hub.badges();
+        html += list.error ? `<div class="alert alert-warning" role="status">Hub badges unavailable (${escape(list.error)})${list.stale ? '; showing the last list' : ''}.</div>` :
+            `<p class="text-body-secondary">${list.badges.length} badges of the assembly from the CCC hub (cached for 5 minutes). Every date of a tour shares its badge: by default the badge whose name contains the tour's title (the shortest such name); a choice here overrides it and saves at once.</p>`;
+        if (lookup.error) html += '<div class="alert alert-warning" role="status">Tour titles unavailable, so tours cannot be matched to badges.</div>';
+        const chosen = new Map();
+        for (const row of badgesOf.all(scope)) {
+            if (!chosen.has(row.event)) chosen.set(row.event, new Map());
+            chosen.get(row.event).set(row.tourKey, row.badgeId);
+        }
+        const byId = new Map(list.badges.map(badge => [badge.id, badge]));
+        const option = (value, label, selected) => `<option value="${escape(value)}"${selected ? ' selected' : ''}>${escape(label)}</option>`;
+        const picture = badge => {
+            if (!badge?.image) return '<span class="text-body-secondary">–</span>';
+            if (new URL(badge.image).origin !== hub.mediaOrigin) return `<span class="small text-body-secondary">image on ${escape(new URL(badge.image).host)}, not shown</span>`;
+            return `<img src="${escape(badge.image)}" alt="${escape(badge.name)}" width="64" height="64" class="rounded border badge-image" loading="lazy">`;
+        };
+        let rows = '';
+        for (const [event, tours] of maps) {
+            const overrides = chosen.get(event) ?? new Map();
+            const titles = new Map();
+            for (const tour of tours) {
+                const title = lookup.titles.get(tour.itemId);
+                if (title !== undefined && tourKey(title) && !titles.has(tourKey(title))) titles.set(tourKey(title), tourTitle(title));
+            }
+            for (const key of overrides.keys()) if (!titles.has(key)) titles.set(key, `${key} (not in the shop's listing)`);
+            for (const [key, title] of [...titles].sort((a, b) => a[1].localeCompare(b[1], 'en'))) {
+                const result = resolveBadge(key, overrides, list.badges);
+                const automatic = overrides.has(key) ? resolveBadge(key, new Map(), list.badges) : result;
+                const current = overrides.has(key) ? (overrides.get(key) || 'none') : 'auto';
+                const unknown = current !== 'auto' && current !== 'none' && !byId.has(current) ? option(current, `Unknown badge ${current}`, true) : '';
+                rows += `<tr><td><code>${escape(event)}</code></td><td>${escape(title)}</td>
+<td><form method="post" action="/admin/badges" class="d-flex gap-2 align-items-center">${hidden('csrf', session.csrf)}${hidden('scope', scope)}${hidden('event', event)}${hidden('tour', key)}<select name="badge" class="form-select form-select-sm badge-select" data-autosubmit aria-label="Badge of ${escape(title)}">
+${option('auto', `Name match: ${automatic.badge?.name ?? 'none'}`, current === 'auto')}${option('none', 'None', current === 'none')}${unknown}${list.badges.map(badge => option(badge.id, badge.state && badge.state !== 'public' ? `${badge.name} (${badge.state})` : badge.name, current === badge.id)).join('')}
+</select><button class="btn btn-sm btn-primary" data-nojs>Save</button></form></td><td>${picture(result.badge)}</td></tr>`;
+            }
+        }
+        if (!rows) return `${html}<div class="alert alert-secondary">No tours with titles to map.</div>`;
+        return `${html}<div class="table-responsive mb-4"><table class="table table-striped table-hover align-middle"><thead><tr><th>Event</th><th>Tour</th><th>Badge</th><th>Image</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     };
 
     const dashboard = async (res, url, session) => {
@@ -412,7 +462,7 @@ td input.form-control{width:6.5em}td.n input.form-control{width:4em}td form{disp
         const option = (value, label, selected) => `<option value="${escape(value)}"${selected ? ' selected' : ''}>${escape(label)}</option>`;
         const done = {
             updated: 'Score updated.', deleted: 'Score deleted.',
-            'tour-deleted': 'Gleis assignment deleted.', 'map-deleted': 'Gleis map deleted.',
+            'tour-deleted': 'Gleis assignment deleted.', 'map-deleted': 'Gleis map deleted.', 'badge-saved': 'Badge saved.',
         }[url.searchParams.get('done')];
         let content;
         if (scope === undefined) content = '<div class="alert alert-secondary">No scores or Gleis maps yet.</div>';
@@ -427,6 +477,7 @@ ${view === 'gleise' ? '' : '<p class="text-body-secondary">Times in Europe/Berli
 ${content}
 <script nonce="${nonce}">
 for (const s of document.querySelectorAll('select[data-autosubmit]')) s.addEventListener('change', () => s.form.requestSubmit());
+for (const b of document.querySelectorAll('[data-nojs]')) b.hidden = true;
 for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListener('submit', e => { if (!confirm(f.dataset.confirm || 'Delete this score?')) e.preventDefault(); });
 </script>`, { nonce, session });
     };
@@ -490,6 +541,27 @@ for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListe
         redirect(res, location(scope, action === 'delete' ? 'tour-deleted' : 'map-deleted', 'gleise'));
     };
 
+    const changeBadge = async (req, res, session) => {
+        const form = await readForm(req);
+        if (!form) return problem(res, 400, 'Bad request', 'Invalid form.');
+        if (!sameOrigin(req) || !same(form.get('csrf'), session.csrf)) {
+            return problem(res, 403, 'Forbidden', 'The form expired or came from another site. Reload the page and try again.');
+        }
+        const scope = form.get('scope') ?? '';
+        const event = form.get('event') || '';
+        const key = form.get('tour') ?? '';
+        const badge = (form.get('badge') || '').toLowerCase();
+        if ((scope !== '' && !validScope(scope)) || !eventPattern.test(event) || !validTourKey(key) ||
+            !(badge === 'auto' || badge === 'none' || validBadgeId(badge))) {
+            return problem(res, 400, 'Bad request', 'Invalid badge choice.');
+        }
+        if (!hub.enabled) return problem(res, 409, 'Hub badges are off', 'Hub badges are off.', escape(location(scope, '', 'gleise')));
+        if (!mapExists.get(scope, event)) return problem(res, 404, 'Not found', 'That Gleis map no longer exists.', escape(location(scope, '', 'gleise')));
+        if (badge === 'auto') clearBadge.run(scope, event, key);
+        else saveBadge.run(scope, event, key, badge === 'none' ? '' : badge, seconds());
+        redirect(res, `${location(scope, 'badge-saved', 'gleise')}#badges`);
+    };
+
     const changeScore = async (req, res, session) => {
         const form = await readForm(req);
         if (!form) return problem(res, 400, 'Bad request', 'Invalid form.');
@@ -548,9 +620,10 @@ for (const f of document.querySelectorAll('form[data-confirm]')) f.addEventListe
             }
             return await dashboard(res, url, session);
         }
-        if (req.method === 'POST' && (path === '/admin/scores' || path === '/admin/tracks')) {
+        if (req.method === 'POST' && (path === '/admin/scores' || path === '/admin/tracks' || path === '/admin/badges')) {
             if (!session) return loginPage(res, 401, 'Please log in.');
             if (!session.admin) return problem(res, 403, 'Not authorised', 'Not authorised.');
+            if (path === '/admin/badges') return changeBadge(req, res, session);
             return path === '/admin/scores' ? changeScore(req, res, session) : changeTracks(req, res, session);
         }
         problem(res, 404, 'Not found', 'Not found.');
