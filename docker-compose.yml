@@ -3,7 +3,7 @@ version: "3.8"
 
 services:
   app:
-    image: ghcr.io/mahn-ke/highscores-hackertours-by-vincent:latest@sha256:59aca43b0d1b82317cbc89627d2bade8d3fd1fdeeae67db683f6e3273ed7cf26
+    image: ghcr.io/mahn-ke/highscores-hackertours-by-vincent:latest@sha256:3852e336a7cc3d490d02540a079bc68ff6bd7b0a2e70b320c9eb2623c5239526
     restart: on-failure:5
     environment:
       - OAUTH_URL=${OAUTH_URL:-https://sso.by.vincent.mahn.ke/realms/sso.by.vincent.mahn.ke}
